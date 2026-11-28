@@ -361,4 +361,130 @@ import PlinthModel
         #expect(!rig.store.suggestions(for: "secret", in: w).contains { $0.subtitle == "secret.com/page" })
         #expect(rig.store.suggestedPages(in: w).isEmpty)
     }
+
+    @Test func aPinCannotJoinAFolderIntoASpaceThatPinsItsSite() {
+        let (rig, w, home) = setUp()
+        guard case .added(let shared) = rig.store.importPin(item("https://y.com/"), space: home, shared: true) else { return }
+        rig.store.importPin(item("https://x.com/home"), space: home)
+        let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
+        guard case .added(let mine) = rig.store.importPin(item("https://x.com/work"), space: work) else { return }
+        rig.store.switchSpace(work, in: w)
+        rig.store.groupPins(mine, onto: shared)
+        #expect(rig.store.pins.first { $0.id == mine }?.space == work)
+        #expect(rig.store.pins.first { $0.id == mine }?.folder == nil)
+        rig.store.createPinFolder(with: shared)
+        rig.store.movePin(mine, toFolder: rig.store.pins.first { $0.id == shared }!.folder!.id)
+        #expect(rig.store.pins.first { $0.id == mine }?.space == work)
+        #expect(rig.store.pins.count == 3)
+        rig.ok()
+    }
+
+    @Test func deletingASpaceKeepsAWanderedPinAndItsHome() {
+        let (rig, w, home) = setUp()
+        let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
+        guard case .added(let id) = rig.store.importPin(item("https://mail.com/"), space: work) else { return }
+        rig.store.switchSpace(work, in: w)
+        let page = rig.store.pins.first { $0.id == id }!.page.id
+        rig.store.pageDidUpdate(page, url: u("https://login.idp.com/x"), title: "Sign in", siteNameHint: nil)
+        rig.store.deleteSpace(work)
+        let shelved = rig.store.shelf(in: w).flatMap(\.pages).map(\.url.absoluteString)
+        #expect(Set(shelved) == ["https://mail.com/", "https://login.idp.com/x"])
+        #expect(rig.store.window(w)?.spaceID == home)
+        rig.ok()
+    }
+
+    @Test func aPageChangingProfileLeavesItsOldVisitAlone() {
+        let (rig, w, _) = setUp()
+        let a = rig.open("https://mail.com/", in: w)
+        rig.store.pageDidUpdate(a, url: nil, title: "Personal inbox", siteNameHint: nil)
+        let profile = rig.store.createProfile(name: "Job")
+        let job = rig.store.createSpace(name: "Job", icon: "briefcase.fill", profile: profile)
+        rig.store.movePage(a, toSpace: job)
+        rig.store.pageDidUpdate(a, url: nil, title: "Work inbox", siteNameHint: nil)
+        #expect(rig.store.history(profile: nil).map(\.title) == ["Personal inbox"])
+        rig.ok()
+    }
+
+    @Test func undoAfterDeletingTheSpaceStillShows() {
+        let (rig, w, home) = setUp()
+        let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
+        rig.store.importShelvedPage(item("https://a.com/"), space: work)
+        rig.store.clearShelf(space: work)
+        rig.store.deleteSpace(work)
+        rig.store.undoClearShelf()
+        #expect(rig.store.shelf(in: w).map(\.space) == [home])
+        rig.ok()
+    }
+
+    @Test func reorderingSpacesDoesNotChangeWhatSyncs() {
+        let (rig, w, home) = setUp()
+        rig.store.importPin(item("https://a.com/"), space: home)
+        let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
+        rig.store.switchSpace(work, in: w)
+        rig.open("https://secret.com/", in: w)
+        rig.store.moveSpace(work, toIndex: 0)
+        #expect(rig.store.syncPayload().pins.map(\.key.host) == ["a.com"])
+        #expect(rig.store.openPagesSummary().isEmpty)
+    }
+
+    @Test func randomSpaceOperationsKeepTheRules() {
+        for seed in 1...150 {
+            var random = SeededRandom(seed: UInt64(seed))
+            let (rig, w, _) = setUp()
+            let second = rig.store.createWindow()
+            var log: [String] = []
+            for step in 0..<120 {
+                let s = rig.store
+                let windows = [w, second]
+                let window = windows[random.next(2)]
+                let spaces = s.spaces.map(\.id)
+                let space = spaces[random.next(spaces.count)]
+                let host = ["a", "b", "c", "d"][random.next(4)]
+                let pages = windows.flatMap { s.allPages(in: $0) }.map(\.id)
+                let page = pages.isEmpty ? nil : pages[random.next(pages.count)]
+                let pin = s.pins.isEmpty ? nil : s.pins[random.next(s.pins.count)]
+                let other = s.pins.isEmpty ? nil : s.pins[random.next(s.pins.count)]
+                let op = random.next(20)
+                log.append("\(step):\(op)")
+                switch op {
+                case 0, 1: rig.open("https://\(host).com/\(random.next(3))", in: window)
+                case 2: s.switchSpace(space, in: window)
+                case 3: if spaces.count < 5 { s.createSpace(name: host, icon: "circle", profile: random.next(2) == 0 ? nil : s.createProfile(name: host)) }
+                case 4: s.deleteSpace(space)
+                case 5: if let page { s.movePage(page, toSpace: space) }
+                case 6: if let page, let site = s.window(window)?.site(containing: page) { s.pin(site: site.id) }
+                case 7: if let pin { s.unpin(pin.id, into: window) }
+                case 8: if let pin { s.movePin(pin.id, toSpace: space) }
+                case 9: if let pin { s.setPinShared(pin.id, !pin.isShared) }
+                case 10: if let pin, let other { s.groupPins(pin.id, onto: other.id) }
+                case 11: if let page { s.closePage(page) }
+                case 12: s.reopenClosedPage(in: window)
+                case 13: if let site = s.window(window)?.sites.first { s.shelve(site: site.id) }
+                case 14: if let entry = s.shelf.first { s.restore(entry: entry.id, page: nil, into: window) }
+                case 15: if let page { s.select(page, in: window) }
+                case 16: if let pin { s.selectPin(pin.id, in: window) }
+                case 17: if let page { s.pageDidUpdate(page, url: u("https://\(host).com/new"), title: host, siteNameHint: nil) }
+                case 18:
+                    if var changed = s.space(space) {
+                        changed.profile = s.profiles.isEmpty || random.next(2) == 0 ? nil : s.profiles[random.next(s.profiles.count)].id
+                        s.updateSpace(changed)
+                    }
+                default: s.clearShelf(space: space); s.undoClearShelf()
+                }
+                let problems = s.checkInvariants()
+                if !problems.isEmpty {
+                    Issue.record("seed \(seed): \(problems) after \(log.suffix(8))")
+                    return
+                }
+            }
+        }
+    }
+}
+
+private struct SeededRandom {
+    var seed: UInt64
+    mutating func next(_ below: Int) -> Int {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        return Int((seed >> 33) % UInt64(max(below, 1)))
+    }
 }

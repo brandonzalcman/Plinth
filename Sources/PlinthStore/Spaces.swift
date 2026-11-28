@@ -93,6 +93,7 @@ extension BrowserStore {
         if let first = spaces.first { return first.id }
         let home = Space(name: name, icon: icon)
         spaces = [home]
+        syncSpaceID = home.id
         for wi in windows.indices where !windows[wi].isPrivate { windows[wi].spaceID = home.id }
         for pi in pins.indices { pins[pi].space = home.id }
         for ei in shelf.indices { shelf[ei].space = home.id }
@@ -122,6 +123,7 @@ extension BrowserStore {
         if new.profile != nil, self.profile(new.profile) == nil { new.profile = old.profile }
         new.linkDomains = Self.cleanedDomains(new.linkDomains)
         let moved = old.profile != new.profile ? pageIDs(inSpace: new.id) : []
+        if old.profile != new.profile { forgetVisits(inSpace: new.id) }
         spaces[i] = new
         for id in moved { emit(.pageReset(id)) }
         repairPinSelections()
@@ -145,6 +147,7 @@ extension BrowserStore {
         guard spaces.count > 1, let index = spaces.firstIndex(where: { $0.id == id }) else { return }
         let neighbour = spaces[index == 0 ? 1 : index - 1].id
         let target = destination.flatMap { d in d != id && space(d) != nil ? d : nil } ?? neighbour
+        if space(id)?.profile != space(target)?.profile { forgetVisits(inSpace: id) }
         // Shelf entries move first, so the pages leaving the bar merge into them.
         let leaving = shelf.filter { $0.space == id }
         shelf.removeAll { $0.space == id }
@@ -166,8 +169,10 @@ extension BrowserStore {
         }
         let doomed = pins.filter { $0.space == id }
         pins.removeAll { $0.space == id }
-        for pin in doomed { addToShelf([pin.page], key: pin.key, name: pin.name, space: target) }
+        for pin in doomed { shelve(pin: pin, to: target) }
         for i in closed.indices where closed[i].space == id { closed[i].space = target }
+        // A clear that can still be undone comes back to the space that takes over.
+        for i in clearedShelf.indices where clearedShelf[i].space == id { clearedShelf[i].space = target }
         spaces.removeAll { $0.id == id }
         repairPinSelections()
         announceSpaces()
@@ -273,7 +278,12 @@ extension BrowserStore {
         if w.selectedPageID == nil, let first = moved.first { focus(first.id, in: &w, countPageVisit: false) }
         w.show(home)
         windows[wi] = w
-        if space(source)?.profile != space(target)?.profile { for page in moved { emit(.pageReset(page.id)) } }
+        if space(source)?.profile != space(target)?.profile {
+            for page in moved {
+                latestHistory[page.id] = nil
+                emit(.pageReset(page.id))
+            }
+        }
         emit(.selectionChanged(w.id))
         commit()
     }
@@ -292,7 +302,10 @@ extension BrowserStore {
         moved.folder = nil
         pins.append(moved)
         pruneAndTidyPinFolders()
-        if changedProfile { emit(.pageReset(moved.page.id)) }
+        if changedProfile {
+            latestHistory[moved.page.id] = nil
+            emit(.pageReset(moved.page.id))
+        }
         repairPinSelections()
         announceSpaces()
         commit()
@@ -362,6 +375,28 @@ extension BrowserStore {
         if let wi = windows.firstIndex(where: { $0.id == id }) { windows[wi].show(home) }
         commit()
         return true
+    }
+
+    /// A page that changes profile stops adding to the visit it made in the old one: what it shows
+    /// next must not land in that profile's history.
+    private func forgetVisits(inSpace id: SpaceID) {
+        for page in pageIDs(inSpace: id) { latestHistory[page] = nil }
+        for entry in shelf where entry.space == id { for page in entry.pages { latestHistory[page.id] = nil } }
+    }
+
+    /// A pin of a deleted space goes to a shelf under the site its page is on. A page that wandered
+    /// off (to a sign-in host, say) also leaves the pin's home behind.
+    private func shelve(pin: PinnedSite, to target: SpaceID) {
+        let key = identity.key(for: pin.page.url)
+        let home = identity.key(for: pin.homeURL)
+        if key != home {
+            var page = Page(url: pin.homeURL, name: "", customName: pin.page.customName, usage: pin.page.usage)
+            page.name = displayName(page, siteName: pin.name)
+            addToShelf([page], key: home, name: pin.name, space: target, quiet: true)
+        }
+        var siteName = key == pin.key ? pin.name : identity.siteName(for: key)
+        if siteName.isEmpty { siteName = key.host }
+        addToShelf([pin.page], key: key, name: siteName, space: target)
     }
 
     /// Every page of a space: on any window's bar, and its own pins.

@@ -24,6 +24,9 @@ public final class BrowserStore {
     public internal(set) var spaces: [Space] = []
     /// Profiles besides the default one.
     public internal(set) var profiles: [SpaceProfile] = []
+    /// The space iCloud sync carries (the one made from what was there). Reordering spaces must not
+    /// change it: the other Macs would see its pins deleted.
+    @ObservationIgnored var syncSpaceID: SpaceID?
     /// While above zero, commits wait: a parked space is showing on a window (`inParked`).
     @ObservationIgnored var holding = 0
     /// Global, in the order they were created. See Groups.swift.
@@ -720,7 +723,8 @@ public final class BrowserStore {
                                      dismissedSuggestions: dismissedSuggestions.map { $0.map(\.host) },
                                      picks: picks.isEmpty ? nil : picks,
                                      groupSuggestions: offers.state == GroupSuggestionState() ? nil : offers.state,
-                                     spaces: spaces.isEmpty ? nil : spaces, profiles: profiles.isEmpty ? nil : profiles)
+                                     spaces: spaces.isEmpty ? nil : spaces, profiles: profiles.isEmpty ? nil : profiles,
+                                     syncSpace: syncSpaceID)
         let data = try snapshot.encoded()
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try data.write(to: storageDirectory.appendingPathComponent(StoreSnapshot.fileName), options: .atomic)
@@ -760,6 +764,7 @@ public final class BrowserStore {
         offers.state = snapshot.groupSuggestions ?? GroupSuggestionState()
         spaces = snapshot.spaces ?? []
         profiles = snapshot.profiles ?? []
+        syncSpaceID = snapshot.syncSpace
         sanitize()
         groupPolicy?.adopt(dismissedSuggestions.map { Set($0.map(\.host)) }, firstTime: snapshot.groupSuggestions == nil,
                            at: now(), into: &offers.state)
@@ -782,8 +787,14 @@ public final class BrowserStore {
                 pin.space = nil
                 pin.isShared = false
             }
-            guard !keptPins.contains(where: { $0.key == pin.key && $0.space == pin.space }),
-                  seenPages.insert(pin.page.id).inserted else { continue }
+            if keptPins.contains(where: { $0.key == pin.key && $0.space == pin.space }) {
+                // A second pin of the site: its page waits on the shelf rather than vanishing.
+                if !seenPages.contains(pin.page.id) {
+                    shelf.insert(ShelfEntry(key: pin.key, name: pin.name, pages: [pin.page], shelvedAt: now(), space: pin.space), at: 0)
+                }
+                continue
+            }
+            guard seenPages.insert(pin.page.id).inserted else { continue }
             if !seenSites.insert(pin.id).inserted {
                 pin = PinnedSite(key: pin.key, name: pin.name, homeURL: pin.homeURL, page: pin.page,
                                  folder: pin.folder, space: pin.space, isShared: pin.isShared)

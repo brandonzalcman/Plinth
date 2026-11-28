@@ -2,10 +2,13 @@ import Foundation
 import PlinthModel
 
 extension BrowserStore {
+    /// The one space sync carries; nil without spaces.
+    private var syncedSpace: SpaceID? { space(syncSpaceID)?.id ?? spaces.first?.id }
+
     /// The synced part of the store: pins, shelf and history. Windows never sync, and neither do
-    /// spaces yet: only the first space's pins and shelf and the default profile's history go.
+    /// spaces yet: only one space's pins and shelf and the default profile's history go.
     public func syncPayload() -> SyncPayload {
-        guard let first = spaces.first?.id else { return SyncPayload(pins: pins, shelf: shelf, history: history) }
+        guard let first = syncedSpace else { return SyncPayload(pins: pins, shelf: shelf, history: history) }
         // The payload carries no space, so another Mac files them in its own first space.
         let syncedPins = pins.filter { $0.space == first }.map { pin in
             var p = pin; p.space = nil; p.isShared = false; return p
@@ -29,8 +32,8 @@ extension BrowserStore {
     /// - History is replaced; each page's pointer to its current visit is kept while the entry exists.
     /// Then the same repairs as loading a file run.
     public func applySynced(_ payload: SyncPayload) {
-        // With spaces, sync only ever touches the first one (and the default profile's history).
-        let first = spaces.first?.id
+        // With spaces, sync only ever touches one of them (and the default profile's history).
+        let first = syncedSpace
         let otherPins = first.map { id in pins.filter { $0.space != id } } ?? []
         let otherShelf = first.map { id in shelf.filter { $0.space != id } } ?? []
         let otherHistory = first == nil ? [] : history.filter { $0.profile != nil }
@@ -121,7 +124,9 @@ extension BrowserStore {
         var seen = Set<URL>()
         var result: [OpenPageSummary] = []
         for w in windows where !w.isPrivate {
-            for site in w.allSites {
+            // With spaces, only the synced space's pages are described to other devices.
+            let shared = syncedSpace.map { id in w.spaceID == id ? w.sites : w.parked.first { $0.space == id }?.sites ?? [] }
+            for site in shared ?? w.sites {
                 for page in site.pages where page.url.scheme?.lowercased() != "about" && seen.insert(page.url).inserted {
                     result.append(OpenPageSummary(url: page.url, name: page.name, title: page.rawTitle, key: site.key))
                 }

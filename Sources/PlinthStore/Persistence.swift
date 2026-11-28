@@ -41,6 +41,7 @@ struct StoreSnapshot: Codable {
     /// Spaces and the profiles besides the default one (see Spaces.swift). Absent without spaces.
     var spaces: [Space]? = nil
     var profiles: [SpaceProfile]? = nil
+    var syncSpace: SpaceID? = nil
 
     private struct VersionProbe: Decodable { var version: Int }
 
