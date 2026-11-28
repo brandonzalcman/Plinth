@@ -63,6 +63,8 @@ public final class BrowserStore {
     /// What the user picked from the command bar, by canonical address (SuggestionResults.swift).
     @ObservationIgnored var picks: [String: PickRecord] = [:]
     @ObservationIgnored var suggestionIndex = SuggestionIndex()
+    /// The same for each profile besides the default one.
+    @ObservationIgnored var profileIndexes: [ProfileID: SuggestionIndex] = [:]
     @ObservationIgnored var lastSuggestionQuery = ""
     @ObservationIgnored private var pendingEvents: [StoreEvent] = []
     @ObservationIgnored private var saveTask: Task<Void, Never>?

@@ -68,6 +68,24 @@ extension BrowserStore {
     /// Every page a window holds, in any space.
     public func allPages(in window: WindowID) -> [Page] { self.window(window)?.allSites.flatMap(\.pages) ?? [] }
 
+    /// Results as seen from `window`: one that lives in another space carries that space's name.
+    public func namingSpaces(_ results: [SearchResult], from window: WindowID) -> [SearchResult] {
+        guard spaces.count > 1, let here = self.window(window)?.spaceID else { return results }
+        let visible = Set(pins(visibleIn: here).map(\.id))
+        return results.map { result in
+            var result = result
+            let there: SpaceID?
+            switch result.target {
+            case .openPage(let page, _): there = spaceID(ofPage: page)
+            case .pin(let id): there = visible.contains(id) ? here : pins.first { $0.id == id }?.space
+            case .shelf(let entry, _): there = shelf.first { $0.id == entry }?.space
+            case .history: there = here
+            }
+            result.spaceName = there == here ? nil : space(there)?.name
+            return result
+        }
+    }
+
     // MARK: - Making and editing spaces
 
     /// Turns spaces on: what is there becomes the first space. Does nothing when there are spaces.
@@ -317,58 +335,6 @@ extension BrowserStore {
             if !s.isEmpty, !s.contains(" "), !out.contains(s) { out.append(s) }
         }
         return out
-    }
-
-    // MARK: - Importing
-
-    /// Adds a pin without opening anything. nil when the space already pins that site.
-    @discardableResult
-    public func addPin(url: URL, name: String, space target: SpaceID?, shared: Bool = false, folder: PinFolder? = nil) -> SiteID? {
-        let home = space(target)?.id ?? spaces.first?.id
-        let key = identity.key(for: url)
-        guard !pins(visibleIn: home).contains(where: { $0.key == key }) else { return nil }
-        let custom = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let siteName = identity.siteName(for: key)
-        var page = Page(url: url, name: "", customName: custom.isEmpty ? nil : custom, usage: Usage(at: now()))
-        page.name = displayName(page, siteName: siteName)
-        let pin = PinnedSite(key: key, name: siteName.isEmpty ? key.host : siteName, homeURL: url, page: page,
-                             folder: folder, space: home, isShared: shared)
-        pins.append(pin)
-        pruneAndTidyPinFolders()
-        announceSpaces()
-        commit()
-        return pin.id
-    }
-
-    /// Puts a page on a space's bar without selecting or loading it. It loads when first shown.
-    @discardableResult
-    public func addPage(url: URL, title: String, space target: SpaceID?, in window: WindowID) -> PageID? {
-        guard let wi = windows.firstIndex(where: { $0.id == window }), !windows[wi].isPrivate else { return nil }
-        var w = windows[wi]
-        let home = w.spaceID
-        if let target = space(target)?.id { w.show(target) }
-        var page = Page(url: url, rawTitle: title, name: "", usage: Usage(at: now()))
-        let key = identity.key(for: url)
-        insert(page, key: key, siteName: nil, into: &w, at: .end)
-        if let stored = w.page(page.id) { page = stored }
-        let first = w.selectedPageID == nil
-        if first { focus(page.id, in: &w, countPageVisit: false) }
-        w.show(home)
-        windows[wi] = w
-        if first, w.spaceID == target || target == nil { emit(.selectionChanged(window)) }
-        commit()
-        return page.id
-    }
-
-    /// Puts an address on a space's shelf.
-    public func addShelvedPage(url: URL, title: String, space target: SpaceID?) {
-        let key = identity.key(for: url)
-        let siteName = identity.siteName(for: key)
-        var page = Page(url: url, rawTitle: title, name: "", usage: Usage(at: now()))
-        page.name = displayName(page, siteName: siteName)
-        addToShelf([page], key: key, name: siteName.isEmpty ? key.host : siteName,
-                   space: space(target)?.id ?? spaces.first?.id, quiet: true)
-        commit()
     }
 
     // MARK: - Internals

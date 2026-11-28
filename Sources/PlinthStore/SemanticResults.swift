@@ -35,7 +35,7 @@ extension BrowserStore {
 
     private func bestResult(for match: SemanticMatch) -> SearchResult {
         for window in windows where !window.isPrivate {
-            for site in window.sites {
+            for site in window.allSites {
                 if let page = site.pages.first(where: { $0.url == match.url }) {
                     return SearchResult(id: "meaning-page-\(page.id.raw.uuidString)", target: .openPage(page.id, window: window.id),
                                         title: page.name, subtitle: Self.displayURL(page.url), key: site.key, byMeaning: true)
@@ -66,7 +66,7 @@ extension BrowserStore {
     public func url(of target: SearchResult.Target) -> URL? {
         switch target {
         case .openPage(let id, _):
-            return findPage(id).map { windows[$0.w].sites[$0.s].pages[$0.p].url }
+            return page(id)?.url
         case .pin(let id):
             return pins.first { $0.id == id }?.page.url
         case .shelf(_, let page):

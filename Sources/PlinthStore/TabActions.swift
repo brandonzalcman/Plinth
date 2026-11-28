@@ -194,12 +194,31 @@ extension BrowserStore {
             if case .pin = top.target { trusted = top.target }
             else if isChosenBefore(top.target, query: query) { trusted = top.target }
         }
-        let matches = TabMatcher.matches(query, windows: windows, pins: pins(in: window), shelf: shelf, in: window,
-                                         preferred: top?.target, trusted: trusted)
+        // Every space is searched; choosing a tab goes to its space.
+        let everywhere = windows.map { var w = $0; w.sites = w.allSites; return w }
+        var matches = TabMatcher.matches(query, windows: everywhere, pins: searchablePins(from: window), shelf: shelf,
+                                         in: window, preferred: top?.target, trusted: trusted)
+        matches.open = matches.open.map { namingSpace($0, from: window) }
+        matches.pinned = matches.pinned.map { namingSpace($0, from: window) }
+        matches.shelved = matches.shelved.map { namingSpace($0, from: window) }
         let longEnough = TabMatcher.tokens(query).contains { $0.count >= TabMatcher.minimumLength }
         // Too little typed to offer anything: a pin that leads today still does.
         if !longEnough, case .pin = top?.target { return arrange(list, matches: nil) }
         return arrange(list, matches: matches)
+    }
+
+    /// The window's pins first, then other spaces' pins of sites those don't cover.
+    private func searchablePins(from window: WindowID) -> [PinnedSite] {
+        let here = pins(in: window)
+        guard hasSpaces, !isPrivate(window: window) else { return here }
+        let covered = Set(here.map(\.key))
+        return here + pins.filter { !covered.contains($0.key) }
+    }
+
+    private func namingSpace(_ action: TabAction, from window: WindowID) -> TabAction {
+        var action = action
+        action.result = namingSpaces([action.result], from: window)[0]
+        return action
     }
 
     /// The user has picked this page before after typing something like `query`.

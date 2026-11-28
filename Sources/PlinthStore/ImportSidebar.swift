@@ -35,26 +35,31 @@ public enum TabImportResult: Sendable, Equatable {
 extension BrowserStore {
     /// Pins a page without opening it: no events, no history. It loads when first selected, like a pin
     /// restored at launch. With `folderNamed`, the pin joins the pin folder of that name (made if there
-    /// isn't one), after its last member.
+    /// isn't one), after its last member. With spaces, it goes to `space` (the first one when nil);
+    /// `shared` shows it in every space on that space's profile.
     @discardableResult
-    public func importPin(_ item: ImportedPage, folderNamed folderName: String? = nil) -> PinImportResult {
+    public func importPin(_ item: ImportedPage, folderNamed folderName: String? = nil, space target: SpaceID? = nil,
+                          shared: Bool = false) -> PinImportResult {
         guard Self.isWeb(item.url) else { return .notWeb }
+        let home = space(target)?.id ?? spaces.first?.id
+        let visible = pins(visibleIn: home)
         let wanted = URLCanonical.key(item.url)
-        if pins.contains(where: { URLCanonical.key($0.homeURL) == wanted || URLCanonical.key($0.page.url) == wanted }) {
+        if visible.contains(where: { URLCanonical.key($0.homeURL) == wanted || URLCanonical.key($0.page.url) == wanted }) {
             return .alreadyPinned
         }
         let key = identity.key(for: item.url)
-        guard !pins.contains(where: { $0.key == key }) else { return .siteTaken }
+        guard !visible.contains(where: { $0.key == key }) else { return .siteTaken }
 
         var siteName = identity.siteName(for: key)
         if siteName.isEmpty { siteName = key.host }
         let page = importedPage(item, siteName: siteName)
 
         // The person's own name for the tab also names the pin.
-        var pin = PinnedSite(key: key, name: page.customName ?? siteName, homeURL: item.url, page: page)
+        var pin = PinnedSite(key: key, name: page.customName ?? siteName, homeURL: item.url, page: page, space: home,
+                             isShared: shared && home != nil)
         var at = pins.count
         if let folderName = Self.importedFolderName(folderName) {
-            if let folder = pins.compactMap(\.folder).first(where: { $0.name == folderName }) {
+            if let folder = pins.filter({ $0.space == home }).compactMap(\.folder).first(where: { $0.name == folderName }) {
                 pin.folder = folder
                 if let last = pins.lastIndex(where: { $0.folder?.id == folder.id }) { at = last + 1 }
             } else {
@@ -74,39 +79,72 @@ extension BrowserStore {
 
     /// Adds a page to the end of a window's bar without selecting or loading it and without a history
     /// entry, so importing many tabs doesn't fetch them all at once. A page of an open site joins that
-    /// site. A window with nothing selected gets this page selected, as with any page it is given.
+    /// site. A bar with nothing selected gets this page selected, as with any page it is given. With
+    /// spaces, it joins `space`'s bar (the window's own when nil).
     @discardableResult
-    public func importOpenPage(_ item: ImportedPage, into window: WindowID) -> TabImportResult {
+    public func importOpenPage(_ item: ImportedPage, into window: WindowID, space target: SpaceID? = nil) -> TabImportResult {
         guard Self.isWeb(item.url) else { return .notWeb }
         guard let wi = windows.firstIndex(where: { $0.id == window }), !windows[wi].isPrivate else { return .alreadyThere }
-        let wanted = URLCanonical.key(item.url)
-        let there = pins.contains { URLCanonical.key($0.homeURL) == wanted || URLCanonical.key($0.page.url) == wanted }
-            || windows.contains { w in !w.isPrivate && w.sites.contains { $0.pages.contains { URLCanonical.key($0.url) == wanted } } }
-            || shelf.contains { $0.pages.contains { URLCanonical.key($0.url) == wanted } }
-        guard !there else { return .alreadyThere }
+        let home = windows[wi].spaceID
+        let there = space(target)?.id ?? home
+        guard !holds(item.url, space: there) else { return .alreadyThere }
+        if let there { windows[wi].show(there) }
 
         let key = identity.key(for: item.url)
+        let added: PageID
+        var selected = false
         if let si = windows[wi].sites.firstIndex(where: { $0.key == key }) {
             let page = importedPage(item, siteName: windows[wi].sites[si].name)
             windows[wi].sites[si].pages.append(page)
-            selectIfNothingIs(page.id, site: si, window: wi)
-            commit()
-            return .added(page.id)
+            selected = selectIfNothingIs(page.id, site: si, window: wi)
+            added = page.id
+        } else {
+            var siteName = identity.siteName(for: key)
+            if siteName.isEmpty { siteName = key.host }
+            let page = importedPage(item, siteName: siteName)
+            windows[wi].sites.append(Site(key: key, name: siteName, pages: [page]))
+            selected = selectIfNothingIs(page.id, site: windows[wi].sites.count - 1, window: wi)
+            added = page.id
         }
+        if let home { windows[wi].show(home) }
+        if selected, there == home { emit(.selectionChanged(windows[wi].id)) }
+        commit()
+        return .added(added)
+    }
+
+    /// Puts an imported page on a space's shelf.
+    @discardableResult
+    public func importShelvedPage(_ item: ImportedPage, space target: SpaceID? = nil) -> TabImportResult {
+        guard Self.isWeb(item.url) else { return .notWeb }
+        let there = space(target)?.id ?? spaces.first?.id
+        guard !holds(item.url, space: there) else { return .alreadyThere }
+        let key = identity.key(for: item.url)
         var siteName = identity.siteName(for: key)
         if siteName.isEmpty { siteName = key.host }
         let page = importedPage(item, siteName: siteName)
-        windows[wi].sites.append(Site(key: key, name: siteName, pages: [page]))
-        selectIfNothingIs(page.id, site: windows[wi].sites.count - 1, window: wi)
+        addToShelf([page], key: key, name: siteName, space: there, quiet: true)
         commit()
         return .added(page.id)
     }
 
-    private func selectIfNothingIs(_ page: PageID, site: Int, window: Int) {
-        guard windows[window].selectedPageID == nil else { return }
+    /// The address is already open, pinned or shelved in this space (anywhere, without spaces).
+    private func holds(_ url: URL, space: SpaceID?) -> Bool {
+        let wanted = URLCanonical.key(url)
+        if pins(visibleIn: space).contains(where: { URLCanonical.key($0.homeURL) == wanted || URLCanonical.key($0.page.url) == wanted }) {
+            return true
+        }
+        for w in windows where !w.isPrivate {
+            let sites = space == nil || w.spaceID == space ? w.sites : w.parked.first { $0.space == space }?.sites ?? []
+            if sites.contains(where: { $0.pages.contains { URLCanonical.key($0.url) == wanted } }) { return true }
+        }
+        return shelf.contains { $0.space == space && $0.pages.contains { URLCanonical.key($0.url) == wanted } }
+    }
+
+    private func selectIfNothingIs(_ page: PageID, site: Int, window: Int) -> Bool {
+        guard windows[window].selectedPageID == nil else { return false }
         windows[window].selectedPageID = page
         windows[window].sites[site].currentPageID = page
-        emit(.selectionChanged(windows[window].id))
+        return true
     }
 
     private func importedPage(_ item: ImportedPage, siteName: String) -> Page {

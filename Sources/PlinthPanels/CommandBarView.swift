@@ -263,6 +263,7 @@ public struct CommandBarView: View {
                             .foregroundStyle(soft)
                             .accessibilityHidden(true)
                     }
+                    if let space = action.result.spaceName { Tag(text: space, palette: palette, onSelection: selected) }
                     Tag(text: Self.tag(for: action.result.target), palette: palette, onSelection: selected,
                         warm: Self.isShelf(action.result.target))
                 case .result(let result):
@@ -281,6 +282,7 @@ public struct CommandBarView: View {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 8)
+                    if let space = result.spaceName { Tag(text: space, palette: palette, onSelection: selected) }
                     Tag(text: result.isTopHit ? "Top hit" : Self.tag(for: result), palette: palette, onSelection: selected,
                         warm: Self.isShelf(result.target))
                 }
@@ -521,9 +523,10 @@ public struct CommandBarView: View {
             return "Suggested search, \(phrase)"
         case .action(let action):
             return ["\(verb(for: action.kind)), \(action.result.title)", action.result.subtitle,
-                    isShelf(action.result.target) ? "on the shelf" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+                    isShelf(action.result.target) ? "on the shelf" : "", action.result.spaceName.map { "in \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
         case .result(let result):
-            return [result.title, result.subtitle, result.isTopHit ? "top hit" : tag(for: result)].filter { !$0.isEmpty }.joined(separator: ", ")
+            return [result.title, result.subtitle, result.isTopHit ? "top hit" : tag(for: result),
+                    result.spaceName.map { "in \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
         }
     }
 

@@ -4,6 +4,10 @@ import PlinthModel
 @testable import PlinthStore
 
 @MainActor @Suite struct SpacesTests {
+    private func item(_ s: String, _ title: String = "") -> ImportedPage {
+        ImportedPage(url: u(s), title: title, customName: title.isEmpty ? nil : title)
+    }
+
     /// A rig with spaces on, one window, and the first space's id.
     private func setUp(dir: URL? = nil) -> (Rig, WindowID, SpaceID) {
         let rig = Rig(dir: dir)
@@ -120,14 +124,15 @@ import PlinthModel
 
     @Test func theSamePinCanExistInTwoSpaces() {
         let (rig, w, home) = setUp()
-        #expect(rig.store.addPin(url: u("https://a.com/"), name: "A", space: home) != nil)
+        #expect(rig.store.importPin(item("https://a.com/", "A"), space: home) != .siteTaken)
         let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
-        let second = rig.store.addPin(url: u("https://a.com/"), name: "A work", space: work)
-        #expect(second != nil)
-        #expect(rig.store.addPin(url: u("https://a.com/x"), name: "", space: work) == nil)
+        guard case .added(let second) = rig.store.importPin(item("https://a.com/", "A work"), space: work) else {
+            Issue.record("not pinned"); return
+        }
+        #expect(rig.store.importPin(item("https://a.com/x"), space: work) == .siteTaken)
         rig.store.switchSpace(work, in: w)
-        #expect(rig.store.pins(in: w).map(\.id) == [second!])
-        #expect(!rig.store.canMovePin(second!, toSpace: home))
+        #expect(rig.store.pins(in: w).map(\.id) == [second])
+        #expect(!rig.store.canMovePin(second, toSpace: home))
         rig.ok()
     }
 
@@ -178,7 +183,7 @@ import PlinthModel
         rig.open("https://home.com/", in: w)
         rig.store.switchSpace(work, in: w)
         let a = rig.open("https://a.com/", in: w)
-        rig.store.addPin(url: u("https://p.com/"), name: "P", space: work)
+        rig.store.importPin(item("https://p.com/", "P"), space: work)
         rig.store.deleteSpace(work)
         #expect(rig.store.spaces.map(\.id) == [home])
         #expect(rig.store.window(w)!.spaceID == home)
@@ -254,8 +259,12 @@ import PlinthModel
         let (rig, w, home) = setUp()
         let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
         rig.log.clear()
-        let a = rig.store.addPage(url: u("https://a.com/"), title: "A", space: work, in: w)!
-        rig.store.addShelvedPage(url: u("https://s.com/"), title: "S", space: work)
+        guard case .added(let a) = rig.store.importOpenPage(item("https://a.com/", "A"), into: w, space: work) else {
+            Issue.record("not added"); return
+        }
+        rig.store.importShelvedPage(item("https://s.com/", "S"), space: work)
+        #expect(rig.store.importOpenPage(item("https://a.com/"), into: w, space: work) == .alreadyThere)
+        #expect(rig.store.importShelvedPage(item("https://a.com/"), space: work) == .alreadyThere)
         #expect(rig.store.window(w)!.spaceID == home)
         #expect(rig.store.spaceID(ofPage: a) == work)
         #expect(!rig.log.events.contains { if case .pageOpened = $0 { return true } else { return false } })
@@ -272,7 +281,7 @@ import PlinthModel
         rig.open("https://a.com/", in: w)
         rig.store.switchSpace(uni, in: w)
         let b = rig.open("https://b.com/", in: w)
-        rig.store.addPin(url: u("https://p.com/"), name: "P", space: uni, shared: true)
+        rig.store.importPin(item("https://p.com/", "P"), space: uni, shared: true)
         try rig.store.save()
         let again = Rig(dir: dir)
         #expect(again.store.spaces == rig.store.spaces)
@@ -310,9 +319,9 @@ import PlinthModel
 
     @Test func syncOnlyTouchesTheFirstSpace() {
         let (rig, w, home) = setUp()
-        rig.store.addPin(url: u("https://a.com/"), name: "A", space: home)
+        rig.store.importPin(item("https://a.com/", "A"), space: home)
         let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
-        rig.store.addPin(url: u("https://b.com/"), name: "B", space: work)
+        rig.store.importPin(item("https://b.com/", "B"), space: work)
         rig.store.switchSpace(work, in: w)
         rig.open("https://c.com/", in: w)
         rig.store.shelve(site: rig.store.window(w)!.sites[0].id)
@@ -324,5 +333,32 @@ import PlinthModel
         #expect(rig.store.pins.map(\.key.host) == ["b.com"])
         #expect(rig.store.shelf.map(\.key.host) == ["c.com"])
         rig.ok()
+    }
+
+    @Test func searchFindsOtherSpacesAndNamesThem() {
+        let (rig, w, home) = setUp()
+        let a = rig.open("https://alpha.com/", in: w)
+        rig.store.importPin(item("https://bravo.com/", "Bravo"), space: home)
+        let work = rig.store.createSpace(name: "Work", icon: "briefcase.fill")
+        rig.store.switchSpace(work, in: w)
+        let head = rig.store.commandHead(for: "alpha", results: rig.store.suggestions(for: "alpha", in: w), in: w)
+        guard case .action(let action) = head.leading[head.selection] else { Issue.record("no switch row"); return }
+        #expect(action.result.target == .openPage(a, window: w))
+        #expect(action.result.spaceName == "Home")
+        let pinned = rig.store.commandHead(for: "bravo", results: rig.store.suggestions(for: "bravo", in: w), in: w)
+        #expect(pinned.leading.contains { if case .action(let p) = $0 { return p.kind == .goToPinned && p.result.spaceName == "Home" } else { return false } })
+        rig.ok()
+    }
+
+    @Test func historySuggestionsStayInTheirProfile() {
+        let (rig, w, _) = setUp()
+        rig.open("https://secret.com/page", in: w)
+        rig.store.closePage(rig.store.window(w)!.selectedPageID!)
+        let profile = rig.store.createProfile(name: "Uni")
+        let uni = rig.store.createSpace(name: "Uni", icon: "book.fill", profile: profile)
+        #expect(rig.store.suggestions(for: "secret", in: w).contains { $0.subtitle.hasPrefix("secret.com") })
+        rig.store.switchSpace(uni, in: w)
+        #expect(!rig.store.suggestions(for: "secret", in: w).contains { $0.subtitle == "secret.com/page" })
+        #expect(rig.store.suggestedPages(in: w).isEmpty)
     }
 }

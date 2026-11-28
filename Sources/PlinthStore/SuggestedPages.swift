@@ -41,15 +41,16 @@ extension BrowserStore {
     /// With nothing typed: the most visited and most recent pages from the history (which holds
     /// the visits other devices synced in), best first. Pages that are already open, pinned or
     /// shelved are left out, since the bar lists those anyway. Empty in a private window: pass `isPrivate`.
-    public func suggestedPages(limit: Int = BrowserStore.suggestedPagesDefault, isPrivate: Bool = false) -> [SearchResult] {
+    public func suggestedPages(limit: Int = BrowserStore.suggestedPagesDefault, isPrivate: Bool = false,
+                               in window: WindowID? = nil) -> [SearchResult] {
         guard !isPrivate, limit > 0 else { return [] }
-        suggestionIndex.update(with: history)
+        let index = refreshedIndex(profile: window.flatMap { activeSpace(in: $0)?.profile })
         var skip = Set<String>()
         for window in windows where !window.isPrivate {
-            for site in window.sites { for page in site.pages { skip.insert(URLCanonical.key(page.url)) } }
+            for site in window.allSites { for page in site.pages { skip.insert(URLCanonical.key(page.url)) } }
         }
         for pin in pins { skip.insert(URLCanonical.key(pin.page.url)); skip.insert(URLCanonical.key(pin.homeURL)) }
         for entry in shelf { for page in entry.pages { skip.insert(URLCanonical.key(page.url)) } }
-        return suggestionIndex.topPages(limit: limit, excluding: skip, now: now())
+        return index.topPages(limit: limit, excluding: skip, now: now())
     }
 }

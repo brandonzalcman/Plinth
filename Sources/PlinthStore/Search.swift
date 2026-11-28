@@ -22,7 +22,7 @@ extension BrowserStore {
         var open: [Hit] = []
         // Private pages are never offered, not even to the private window itself.
         for window in windows where !window.isPrivate {
-            for site in window.sites {
+            for site in window.allSites {
                 for page in site.pages {
                     guard let score = Self.score(tokens, name: page.name, title: page.rawTitle, url: page.url, site: site.name) else { continue }
                     open.append(Hit(result: SearchResult(id: "page-\(page.id.raw.uuidString)",
