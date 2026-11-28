@@ -20,6 +20,12 @@ public final class BrowserStore {
     public internal(set) var history: [HistoryEntry] = []
     /// Lifetime usage per site key.
     public internal(set) var siteStats: [SiteKey: Usage] = [:]
+    /// In switcher order. Empty until a shell turns spaces on (see Spaces.swift).
+    public internal(set) var spaces: [Space] = []
+    /// Profiles besides the default one.
+    public internal(set) var profiles: [SpaceProfile] = []
+    /// While above zero, commits wait: a parked space is showing on a window (`inParked`).
+    @ObservationIgnored var holding = 0
     /// Global, in the order they were created. See Groups.swift.
     public internal(set) var groups: [SiteGroup] = []
     @ObservationIgnored public var onEvent: ((StoreEvent) -> Void)?
@@ -51,7 +57,7 @@ public final class BrowserStore {
     @ObservationIgnored let now: @Sendable () -> Date
 
     /// Pages closed by hand, oldest first.
-    @ObservationIgnored private(set) var closed: [ClosedPage] = []
+    @ObservationIgnored var closed: [ClosedPage] = []
     /// The history entry for each page's current visit.
     @ObservationIgnored var latestHistory: [PageID: UUID] = [:]
     /// What the user picked from the command bar, by canonical address (SuggestionResults.swift).
@@ -82,7 +88,7 @@ public final class BrowserStore {
 
     /// A private window (`isPrivate`) leaves no trace; see Private.swift.
     @discardableResult public func createWindow(isPrivate: Bool = false) -> WindowID {
-        let window = WindowState(isPrivate: isPrivate)
+        let window = WindowState(isPrivate: isPrivate, spaceID: isPrivate ? nil : spaces.first?.id)
         windows.append(window)
         commit()
         return window.id
@@ -93,7 +99,10 @@ public final class BrowserStore {
         guard let wi = windows.firstIndex(where: { $0.id == id }) else { return }
         let window = windows.remove(at: wi)
         for site in window.sites {
-            retire(site.pages, key: site.key, name: site.name, private: window.isPrivate)
+            retire(site.pages, key: site.key, name: site.name, private: window.isPrivate, space: window.spaceID)
+        }
+        for tabs in window.parked {
+            for site in tabs.sites { retire(site.pages, key: site.key, name: site.name, private: window.isPrivate, space: tabs.space) }
         }
         if window.isPrivate { forgetPrivate(window) }
         commit()
@@ -116,6 +125,12 @@ public final class BrowserStore {
     /// selected. An unknown window is ignored and the returned id refers to nothing.
     @discardableResult
     public func openPage(url: URL, in window: WindowID, select: Bool = true, opener: PageID? = nil) -> PageID {
+        // A page opened by a page in another space belongs to that space.
+        if let opener, let at = parkedLocation(of: opener), windows[at.w].id == window {
+            var opened = PageID()
+            _ = inParked(opener) { opened = openPage(url: url, in: window, select: select, opener: opener) }
+            return opened
+        }
         let page = Page(url: url, name: "", usage: Usage(at: now()))
         guard let wi = windows.firstIndex(where: { $0.id == window }) else { return page.id }
         var w = windows[wi]
@@ -135,10 +150,11 @@ public final class BrowserStore {
     /// Closes a page by hand. It stays in history and can be reopened, but does not go to the shelf.
     /// A pin's page cannot be closed (unpin it first); shelved pages are removed with `removeFromShelf`.
     public func closePage(_ id: PageID) {
+        if inParked(id, { closePage(id) }) { return }
         guard let loc = findPage(id) else { return }
         var w = windows[loc.w]
         guard let d = detach(id, from: &w) else { return }
-        if !w.isPrivate { pushClosed(d, window: w.id) } else { latestHistory[id] = nil }
+        if !w.isPrivate { pushClosed(d, window: w.id, space: w.spaceID) } else { latestHistory[id] = nil }
         emit(.pageClosed(id))
         repair(&w, removed: [id], sameSite: d.siteRemoved ? nil : (d.siteID, d.pageIndex))
         windows[loc.w] = w
@@ -153,7 +169,7 @@ public final class BrowserStore {
         for (index, page) in site.pages.enumerated() {
             if !w.isPrivate {
                 pushClosed(Detached(page: page, siteIndex: loc.s, pageIndex: index, siteID: site.id, key: site.key,
-                                    siteName: site.name, siteRemoved: true), window: w.id)
+                                    siteName: site.name, siteRemoved: true), window: w.id, space: w.spaceID)
             }
             emit(.pageClosed(page.id))
         }
@@ -168,6 +184,7 @@ public final class BrowserStore {
     @discardableResult public func reopenClosedPage(in window: WindowID) -> PageID? {
         guard let wi = windows.firstIndex(where: { $0.id == window }), !windows[wi].isPrivate,
               let entry = closed.popLast() else { return nil }
+        if let home = entry.space, space(home) != nil { switchSpace(home, in: window) }
         var w = windows[wi]
         var page = entry.page
         page.fade = .live
@@ -186,6 +203,15 @@ public final class BrowserStore {
     /// that is already selected does nothing.
     public func select(_ page: PageID, in window: WindowID) {
         guard let wi = windows.firstIndex(where: { $0.id == window }) else { return }
+        // Choosing a page (or pin) of another space goes to that space first.
+        if !windows[wi].isPrivate {
+            if let tabs = windows[wi].parked.first(where: { $0.sites.contains { $0.pages.contains { $0.id == page } } }) {
+                switchSpace(tabs.space, in: window)
+            } else if let pin = pins.first(where: { $0.page.id == page }), let home = pin.space,
+                      !pins(visibleIn: windows[wi].spaceID).contains(where: { $0.id == pin.id }) {
+                switchSpace(home, in: window)
+            }
+        }
         var w = windows[wi]
         guard w.selectedPageID != page else {
             // Already selected, but reaching it by any means still unfolds its site.
@@ -195,7 +221,7 @@ public final class BrowserStore {
             }
             return
         }
-        guard w.page(page) != nil || (!w.isPrivate && pins.contains(where: { $0.page.id == page })) else { return }
+        guard w.page(page) != nil || (!w.isPrivate && pins(visibleIn: w.spaceID).contains(where: { $0.page.id == page })) else { return }
         focus(page, in: &w)
         emit(.selectionChanged(window))
         windows[wi] = w
@@ -257,6 +283,7 @@ public final class BrowserStore {
     /// The page reports where it is and what it is called. A URL on a different site moves the
     /// page to that site's place on the bar; a pin's page accepts any URL and stays a pin.
     public func pageDidUpdate(_ id: PageID, url: URL?, title: String?, siteNameHint: String?) {
+        if inParked(id, { pageDidUpdate(id, url: url, title: title, siteNameHint: siteNameHint) }) { return }
         let hint = siteNameHint.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
 
         if let loc = findPage(id) {
@@ -326,6 +353,7 @@ public final class BrowserStore {
 
     public func pageDidScroll(_ id: PageID, y: Double) {
         guard y.isFinite else { return }
+        if inParked(id, { pageDidScroll(id, y: y) }) { return }
         if let loc = findPage(id) {
             guard windows[loc.w].sites[loc.s].pages[loc.p].scrollY != y else { return }
             windows[loc.w].sites[loc.s].pages[loc.p].scrollY = y
@@ -341,6 +369,7 @@ public final class BrowserStore {
     /// Adds frontmost time to the page and to the history entry for its current visit.
     public func recordDwell(_ id: PageID, seconds: TimeInterval) {
         guard seconds.isFinite, seconds > 0 else { return }
+        if inParked(id, { recordDwell(id, seconds: seconds) }) { return }
         if let loc = findPage(id) {
             windows[loc.w].sites[loc.s].pages[loc.p].dwell += seconds
         } else if let pi = pins.firstIndex(where: { $0.page.id == id }) {
@@ -356,6 +385,7 @@ public final class BrowserStore {
 
     /// Gives a page a name of the user's own. nil or blank goes back to the derived name.
     public func rename(_ id: PageID, to name: String?) {
+        if inParked(id, { rename(id, to: name) }) { return }
         let custom = name.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
         if let loc = findPage(id) {
             var page = windows[loc.w].sites[loc.s].pages[loc.p]
@@ -385,12 +415,19 @@ public final class BrowserStore {
     /// A page on any window's bar, or a pin's page. Shelved pages are not found here.
     public func page(_ id: PageID) -> Page? {
         if let loc = findPage(id) { return windows[loc.w].sites[loc.s].pages[loc.p] }
-        return pins.first { $0.page.id == id }?.page
+        if let pin = pins.first(where: { $0.page.id == id }) { return pin.page }
+        for w in windows {
+            for tabs in w.parked {
+                for site in tabs.sites { if let p = site.pages.first(where: { $0.id == id }) { return p } }
+            }
+        }
+        return nil
     }
 
     /// The window whose bar holds the page. For a pin's page: the first window showing it, if any.
     public func windowID(containing page: PageID) -> WindowID? {
         if let loc = findPage(page) { return windows[loc.w].id }
+        if let at = parkedLocation(of: page) { return windows[at.w].id }
         if pins.contains(where: { $0.page.id == page }) {
             return windows.first { $0.selectedPageID == page }?.id
         }
@@ -425,6 +462,7 @@ public final class BrowserStore {
     /// Reorders a page inside its own site. `toIndex` is the page's index in the site's `pages`
     /// once the move is done; it is clamped. Pins and shelved pages are ignored.
     public func movePage(_ page: PageID, toIndex: Int) {
+        if inParked(page, { movePage(page, toIndex: toIndex) }) { return }
         guard let loc = findPage(page) else { return }
         var pages = windows[loc.w].sites[loc.s].pages
         let moved = pages.remove(at: loc.p)
@@ -441,12 +479,12 @@ public final class BrowserStore {
         guard let loc = findSite(site), !windows[loc.w].isPrivate else { return }
         var w = windows[loc.w]
         let s = w.sites[loc.s]
-        guard !pins.contains(where: { $0.key == s.key }) else { return }
+        guard !pins(visibleIn: w.spaceID).contains(where: { $0.key == s.key }) else { return }
         let pageID = s.currentPage.id
         guard let d = detach(pageID, from: &w) else { return }
         var page = d.page
         page.fade = .live
-        pins.append(PinnedSite(key: s.key, name: s.name, homeURL: page.url, page: page))
+        pins.append(PinnedSite(key: s.key, name: s.name, homeURL: page.url, page: page, space: w.spaceID))
         if let split = w.split, split.contains(pageID) {
             // A pin cannot be half of a split.
             if let selected = w.selectedPageID, split.contains(selected) { emit(.selectionChanged(w.id)) }
@@ -474,6 +512,12 @@ public final class BrowserStore {
             w.sites[at.s].currentPageID = pageID
         }
         windows[wi] = w
+        // Parked spaces that had the pin selected choose again when they come back.
+        for oi in windows.indices {
+            for ti in windows[oi].parked.indices where windows[oi].parked[ti].selectedPageID == pageID {
+                windows[oi].parked[ti].selectedPageID = windows[oi].parked[ti].sites.first?.currentPageID
+            }
+        }
         for oi in windows.indices where oi != wi && windows[oi].selectedPageID == pageID {
             var other = windows[oi]
             other.selectedPageID = nil
@@ -542,40 +586,51 @@ public final class BrowserStore {
         let t = now()
         for wi in windows.indices {
             var w = windows[wi]
-            let visible = w.visiblePageIDs
-            let verdict = fader.evaluate(sites: w.sites, stats: siteStats, visible: visible, now: t)
-            if let check = verdict.nextCheck { next = next.map { min($0, check) } ?? check }
-
-            for si in w.sites.indices {
-                if let stage = verdict.siteStages[w.sites[si].id] { w.sites[si].fade = stage }
-                for pi in w.sites[si].pages.indices {
-                    if let stage = verdict.pageStages[w.sites[si].pages[pi].id] { w.sites[si].pages[pi].fade = stage }
-                }
+            fade(&w, at: t, next: &next)
+            // Pages waiting in other spaces fade too; each space's current page stays.
+            let home = w.spaceID
+            for space in w.parked.map(\.space) {
+                w.show(space)
+                fade(&w, at: t, next: &next)
             }
-
-            var removed = Set<PageID>()
-            for siteID in verdict.sitesToShelve {
-                guard let si = w.sites.firstIndex(where: { $0.id == siteID }),
-                      !w.sites[si].pages.contains(where: { visible.contains($0.id) }) else { continue }
-                let site = w.sites.remove(at: si)
-                removed.formUnion(site.pages.map(\.id))
-                retire(site.pages, key: site.key, name: site.name, private: w.isPrivate)
-            }
-            let wanted = Set(verdict.pagesToShelve).subtracting(visible)
-            if !wanted.isEmpty {
-                for site in w.sites {
-                    let leaving = site.pages.filter { wanted.contains($0.id) }
-                    guard !leaving.isEmpty else { continue }
-                    for page in leaving { _ = detach(page.id, from: &w) }
-                    removed.formUnion(leaving.map(\.id))
-                    retire(leaving, key: site.key, name: site.name, private: w.isPrivate)
-                }
-            }
-            repair(&w, removed: removed)
+            w.show(home)
             windows[wi] = w
         }
         commit()
         return next
+    }
+
+    private func fade(_ w: inout WindowState, at t: Date, next: inout Date?) {
+        let visible = w.visiblePageIDs
+        let verdict = fader.evaluate(sites: w.sites, stats: siteStats, visible: visible, now: t)
+        if let check = verdict.nextCheck { next = next.map { min($0, check) } ?? check }
+
+        for si in w.sites.indices {
+            if let stage = verdict.siteStages[w.sites[si].id] { w.sites[si].fade = stage }
+            for pi in w.sites[si].pages.indices {
+                if let stage = verdict.pageStages[w.sites[si].pages[pi].id] { w.sites[si].pages[pi].fade = stage }
+            }
+        }
+
+        var removed = Set<PageID>()
+        for siteID in verdict.sitesToShelve {
+            guard let si = w.sites.firstIndex(where: { $0.id == siteID }),
+                  !w.sites[si].pages.contains(where: { visible.contains($0.id) }) else { continue }
+            let site = w.sites.remove(at: si)
+            removed.formUnion(site.pages.map(\.id))
+            retire(site.pages, key: site.key, name: site.name, private: w.isPrivate, space: w.spaceID)
+        }
+        let wanted = Set(verdict.pagesToShelve).subtracting(visible)
+        if !wanted.isEmpty {
+            for site in w.sites {
+                let leaving = site.pages.filter { wanted.contains($0.id) }
+                guard !leaving.isEmpty else { continue }
+                for page in leaving { _ = detach(page.id, from: &w) }
+                removed.formUnion(leaving.map(\.id))
+                retire(leaving, key: site.key, name: site.name, private: w.isPrivate, space: w.spaceID)
+            }
+        }
+        repair(&w, removed: removed)
     }
 
     /// Puts a whole site away by hand, kept or not, on screen or not.
@@ -583,7 +638,7 @@ public final class BrowserStore {
         guard let loc = findSite(site) else { return }
         var w = windows[loc.w]
         let s = w.sites.remove(at: loc.s)
-        retire(s.pages, key: s.key, name: s.name, private: w.isPrivate)
+        retire(s.pages, key: s.key, name: s.name, private: w.isPrivate, space: w.spaceID)
         repair(&w, removed: Set(s.pages.map(\.id)))
         windows[loc.w] = w
         commit()
@@ -593,8 +648,11 @@ public final class BrowserStore {
     /// the whole entry. The restored page (or the most recently used of them) is selected.
     /// Emits `.pagesRestored` then `.selectionChanged`.
     @discardableResult public func restore(entry: SiteID, page: PageID?, into window: WindowID) -> [PageID] {
-        guard let ei = shelf.firstIndex(where: { $0.id == entry }),
+        guard let found = shelf.first(where: { $0.id == entry }),
               let wi = windows.firstIndex(where: { $0.id == window }), !windows[wi].isPrivate else { return [] }
+        // Pages go back to the space they came from.
+        if let home = found.space, space(home) != nil { switchSpace(home, in: window) }
+        guard let ei = shelf.firstIndex(where: { $0.id == entry }) else { return [] }
         var e = shelf[ei]
         var pages: [Page]
         if let page {
@@ -659,7 +717,8 @@ public final class BrowserStore {
                                      groups: groups, coOpen: coOpenRecordsForSaving(),
                                      dismissedSuggestions: dismissedSuggestions.map { $0.map(\.host) },
                                      picks: picks.isEmpty ? nil : picks,
-                                     groupSuggestions: offers.state == GroupSuggestionState() ? nil : offers.state)
+                                     groupSuggestions: offers.state == GroupSuggestionState() ? nil : offers.state,
+                                     spaces: spaces.isEmpty ? nil : spaces, profiles: profiles.isEmpty ? nil : profiles)
         let data = try snapshot.encoded()
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try data.write(to: storageDirectory.appendingPathComponent(StoreSnapshot.fileName), options: .atomic)
@@ -697,6 +756,8 @@ public final class BrowserStore {
         loadCoOpen(snapshot.coOpen ?? [])
         picks = snapshot.picks ?? [:]
         offers.state = snapshot.groupSuggestions ?? GroupSuggestionState()
+        spaces = snapshot.spaces ?? []
+        profiles = snapshot.profiles ?? []
         sanitize()
         groupPolicy?.adopt(dismissedSuggestions.map { Set($0.map(\.host)) }, firstTime: snapshot.groupSuggestions == nil,
                            at: now(), into: &offers.state)
@@ -709,10 +770,21 @@ public final class BrowserStore {
         var seenSites = Set<SiteID>()
         var seenWindows = Set<WindowID>()
 
+        sanitizeSpaces()
+
         var keptPins: [PinnedSite] = []
-        for var pin in pins where seenPages.insert(pin.page.id).inserted && !keptPins.contains(where: { $0.key == pin.key }) {
+        for var pin in pins {
+            if let first = spaces.first?.id {
+                if space(pin.space) == nil { pin.space = first }
+            } else {
+                pin.space = nil
+                pin.isShared = false
+            }
+            guard !keptPins.contains(where: { $0.key == pin.key && $0.space == pin.space }),
+                  seenPages.insert(pin.page.id).inserted else { continue }
             if !seenSites.insert(pin.id).inserted {
-                pin = PinnedSite(key: pin.key, name: pin.name, homeURL: pin.homeURL, page: pin.page)
+                pin = PinnedSite(key: pin.key, name: pin.name, homeURL: pin.homeURL, page: pin.page,
+                                 folder: pin.folder, space: pin.space, isShared: pin.isShared)
                 seenSites.insert(pin.id)
             }
             pin.page.fade = .live
@@ -724,62 +796,38 @@ public final class BrowserStore {
 
         var keptWindows: [WindowState] = []
         for old in windows where seenWindows.insert(old.id).inserted {
-            var w = old
-            w.sites = []
-            for site in old.sites {
-                for page in site.pages where seenPages.insert(page.id).inserted {
-                    let key = identity.key(for: page.url)
-                    if key == site.key, !w.sites.contains(where: { $0.key == key }) {
-                        // First page of a site that is where it belongs: the site keeps its identity.
-                        let id = seenSites.insert(site.id).inserted ? site.id : SiteID()
-                        seenSites.insert(id)
-                        var p = page
-                        if p.name.isEmpty { p.name = displayName(p, siteName: site.name) }
-                        w.sites.append(Site(id: id, key: key, name: site.name, pages: [p], currentPageID: site.currentPageID,
-                                            isKept: site.isKept, fade: site.fade, isFolded: site.isFolded))
-                    } else {
-                        insert(page, key: key, siteName: key == site.key ? site.name : nil, into: &w, at: .end)
-                    }
-                }
+            let w = placeInSpaces(old)
+            var tidy = tidyBar(w, seenPages: &seenPages, seenSites: &seenSites)
+            tidy.parked = []
+            for tabs in w.parked {
+                var view = WindowState(id: w.id, sites: tabs.sites, selectedPageID: tabs.selectedPageID, split: tabs.split,
+                                       focusedGroup: tabs.focusedGroup, spaceID: tabs.space)
+                view = tidyBar(view, seenPages: &seenPages, seenSites: &seenSites)
+                let kept = SpaceTabs(space: tabs.space, sites: view.sites, selectedPageID: view.selectedPageID,
+                                     split: view.split, focusedGroup: view.focusedGroup)
+                if !kept.isEmpty { tidy.parked.append(kept) }
             }
-            for si in w.sites.indices {
-                if !seenSites.contains(w.sites[si].id) { seenSites.insert(w.sites[si].id) }
-                if !w.sites[si].pages.contains(where: { $0.id == w.sites[si].currentPageID }) {
-                    w.sites[si].currentPageID = w.sites[si].pages[w.sites[si].pages.count - 1].id
-                }
-            }
-            if let split = w.split {
-                if split.leading == split.trailing || w.page(split.leading) == nil || w.page(split.trailing) == nil {
-                    w.split = nil
-                } else {
-                    w.split?.fraction = split.fraction.isFinite ? min(max(split.fraction, 0.2), 0.8) : 0.5
-                }
-            }
-            if let selected = w.selectedPageID, w.page(selected) == nil, !pins.contains(where: { $0.page.id == selected }) {
-                w.selectedPageID = nil
-            }
-            if w.selectedPageID == nil, let next = mostRecentPage(in: w) {
-                w.selectedPageID = next
-            }
-            if let selected = w.selectedPageID, let at = indices(of: selected, in: w) {
-                w.sites[at.s].currentPageID = selected
-            }
-            keptWindows.append(w)
+            keptWindows.append(tidy)
         }
         if keptWindows != windows { windows = keptWindows }
 
         var keptShelf: [ShelfEntry] = []
-        for entry in shelf {
+        for var entry in shelf {
+            if let first = spaces.first?.id {
+                if space(entry.space) == nil { entry.space = first }
+            } else {
+                entry.space = nil
+            }
             for page in entry.pages where seenPages.insert(page.id).inserted {
                 let key = identity.key(for: page.url)
-                if let i = keptShelf.firstIndex(where: { $0.key == key }) {
+                if let i = keptShelf.firstIndex(where: { $0.key == key && $0.space == entry.space }) {
                     keptShelf[i].pages.append(page)
                     keptShelf[i].shelvedAt = max(keptShelf[i].shelvedAt, entry.shelvedAt)
                 } else {
                     let reuse = key == entry.key && seenSites.insert(entry.id).inserted
                     let fresh = ShelfEntry(id: reuse ? entry.id : SiteID(), key: key,
                                            name: key == entry.key ? entry.name : identity.siteName(for: key),
-                                           pages: [page], shelvedAt: entry.shelvedAt)
+                                           pages: [page], shelvedAt: entry.shelvedAt, space: entry.space)
                     seenSites.insert(fresh.id)
                     keptShelf.append(fresh)
                 }
@@ -795,6 +843,93 @@ public final class BrowserStore {
         ensureStats()
     }
 
+    /// Unique spaces and profiles, and no space on a profile that is gone.
+    private func sanitizeSpaces() {
+        var seenProfiles = Set<ProfileID>()
+        let keptProfiles = profiles.filter { seenProfiles.insert($0.id).inserted }
+        if keptProfiles != profiles { profiles = keptProfiles }
+        var seen = Set<SpaceID>()
+        var kept: [Space] = []
+        for var space in spaces where seen.insert(space.id).inserted {
+            if let p = space.profile, !seenProfiles.contains(p) { space.profile = nil }
+            kept.append(space)
+        }
+        if kept != spaces { spaces = kept }
+    }
+
+    /// Gives a loaded window a real active space; pages parked under a space that is gone (or under
+    /// the active one) join the bar.
+    private func placeInSpaces(_ old: WindowState) -> WindowState {
+        var w = old
+        guard let first = spaces.first?.id, !w.isPrivate else {
+            w.sites += w.parked.flatMap(\.sites)
+            w.parked = []
+            w.spaceID = nil
+            return w
+        }
+        if space(w.spaceID) == nil {
+            w.spaceID = first
+        }
+        var parked: [SpaceTabs] = []
+        for tabs in w.parked {
+            if tabs.space == w.spaceID || space(tabs.space) == nil {
+                w.sites += tabs.sites
+            } else if let i = parked.firstIndex(where: { $0.space == tabs.space }) {
+                parked[i].sites += tabs.sites
+            } else {
+                parked.append(tabs)
+            }
+        }
+        w.parked = parked
+        return w
+    }
+
+    /// One bar made to obey the rules: pages filed under their sites, a valid selection and split.
+    private func tidyBar(_ old: WindowState, seenPages: inout Set<PageID>, seenSites: inout Set<SiteID>) -> WindowState {
+        var w = old
+        w.sites = []
+        for site in old.sites {
+            for page in site.pages where seenPages.insert(page.id).inserted {
+                let key = identity.key(for: page.url)
+                if key == site.key, !w.sites.contains(where: { $0.key == key }) {
+                    // First page of a site that is where it belongs: the site keeps its identity.
+                    let id = seenSites.insert(site.id).inserted ? site.id : SiteID()
+                    seenSites.insert(id)
+                    var p = page
+                    if p.name.isEmpty { p.name = displayName(p, siteName: site.name) }
+                    w.sites.append(Site(id: id, key: key, name: site.name, pages: [p], currentPageID: site.currentPageID,
+                                        isKept: site.isKept, fade: site.fade, isFolded: site.isFolded))
+                } else {
+                    insert(page, key: key, siteName: key == site.key ? site.name : nil, into: &w, at: .end)
+                }
+            }
+        }
+        for si in w.sites.indices {
+            if !seenSites.contains(w.sites[si].id) { seenSites.insert(w.sites[si].id) }
+            if !w.sites[si].pages.contains(where: { $0.id == w.sites[si].currentPageID }) {
+                w.sites[si].currentPageID = w.sites[si].pages[w.sites[si].pages.count - 1].id
+            }
+        }
+        if let split = w.split {
+            if split.leading == split.trailing || w.page(split.leading) == nil || w.page(split.trailing) == nil {
+                w.split = nil
+            } else {
+                w.split?.fraction = split.fraction.isFinite ? min(max(split.fraction, 0.2), 0.8) : 0.5
+            }
+        }
+        if let selected = w.selectedPageID, w.page(selected) == nil,
+           !pins(visibleIn: w.spaceID).contains(where: { $0.page.id == selected }) {
+            w.selectedPageID = nil
+        }
+        if w.selectedPageID == nil, let next = mostRecentPage(in: w) {
+            w.selectedPageID = next
+        }
+        if let selected = w.selectedPageID, let at = indices(of: selected, in: w) {
+            w.sites[at.s].currentPageID = selected
+        }
+        return w
+    }
+
     // MARK: - Invariants
 
     /// Every rule the state must obey. Empty means all is well.
@@ -803,55 +938,71 @@ public final class BrowserStore {
         var pageIDs = Set<PageID>()
         var siteIDs = Set<SiteID>()
         var windowIDs = Set<WindowID>()
-        var pinKeys = Set<SiteKey>()
+        var pinKeys = Set<String>()
 
         for pin in pins {
             if !pageIDs.insert(pin.page.id).inserted { problems.append("duplicate page id (pin \(pin.name))") }
             if !siteIDs.insert(pin.id).inserted { problems.append("duplicate site id (pin \(pin.name))") }
-            if !pinKeys.insert(pin.key).inserted { problems.append("two pins for \(pin.key.host)") }
+            if !pinKeys.insert("\(pin.space?.raw.uuidString ?? "") \(pin.key.host)").inserted { problems.append("two pins for \(pin.key.host)") }
+            if hasSpaces, space(pin.space) == nil { problems.append("pin \(pin.name) in no space") }
             if pin.page.name.isEmpty { problems.append("pin page with empty name") }
             if pin.page.fade != .live { problems.append("pin \(pin.name) is fading") }
             if siteStats[pin.key] == nil { problems.append("no stats for pin \(pin.key.host)") }
         }
         let pinPages = Set(pins.map(\.page.id))
 
-        for w in windows {
-            if !windowIDs.insert(w.id).inserted { problems.append("duplicate window id") }
-            var keys = Set<SiteKey>()
-            var local = Set<PageID>()
-            for site in w.sites {
-                if !siteIDs.insert(site.id).inserted { problems.append("duplicate site id (\(site.name))") }
-                if !keys.insert(site.key).inserted { problems.append("two sites for \(site.key.host) in one window") }
-                if site.pages.isEmpty { problems.append("empty site \(site.name)") }
-                if !site.pages.contains(where: { $0.id == site.currentPageID }) { problems.append("site \(site.name): currentPageID is not one of its pages") }
-                if site.name.isEmpty { problems.append("site with empty name (\(site.key.host))") }
-                if siteStats[site.key] == nil { problems.append("no stats for \(site.key.host)") }
-                for page in site.pages {
-                    if !pageIDs.insert(page.id).inserted { problems.append("duplicate page id (\(page.name))") }
-                    local.insert(page.id)
-                    if page.name.isEmpty { problems.append("page with empty name (\(page.url.absoluteString))") }
-                    if let custom = page.customName, custom != page.name { problems.append("page name ignores its custom name") }
-                    if identity.key(for: page.url) != site.key { problems.append("page \(page.url.absoluteString) sits in site \(site.key.host)") }
+        for window in windows {
+            if !windowIDs.insert(window.id).inserted { problems.append("duplicate window id") }
+            if hasSpaces, !window.isPrivate, space(window.spaceID) == nil { problems.append("window in no space") }
+            if !hasSpaces || window.isPrivate, window.spaceID != nil || !window.parked.isEmpty { problems.append("window should have no space") }
+            if Set(window.parked.map(\.space)).count != window.parked.count || window.parked.contains(where: { $0.space == window.spaceID }) {
+                problems.append("a space is held twice by one window")
+            }
+            let views = [window] + window.parked.map { tabs -> WindowState in
+                if space(tabs.space) == nil { problems.append("pages parked in a space that is gone") }
+                return WindowState(id: window.id, sites: tabs.sites, selectedPageID: tabs.selectedPageID, split: tabs.split,
+                                   spaceID: tabs.space)
+            }
+            for w in views {
+                var keys = Set<SiteKey>()
+                var local = Set<PageID>()
+                for site in w.sites {
+                    if !siteIDs.insert(site.id).inserted { problems.append("duplicate site id (\(site.name))") }
+                    if !keys.insert(site.key).inserted { problems.append("two sites for \(site.key.host) in one window") }
+                    if site.pages.isEmpty { problems.append("empty site \(site.name)") }
+                    if !site.pages.contains(where: { $0.id == site.currentPageID }) { problems.append("site \(site.name): currentPageID is not one of its pages") }
+                    if site.name.isEmpty { problems.append("site with empty name (\(site.key.host))") }
+                    if siteStats[site.key] == nil { problems.append("no stats for \(site.key.host)") }
+                    for page in site.pages {
+                        if !pageIDs.insert(page.id).inserted { problems.append("duplicate page id (\(page.name))") }
+                        local.insert(page.id)
+                        if page.name.isEmpty { problems.append("page with empty name (\(page.url.absoluteString))") }
+                        if let custom = page.customName, custom != page.name { problems.append("page name ignores its custom name") }
+                        if identity.key(for: page.url) != site.key { problems.append("page \(page.url.absoluteString) sits in site \(site.key.host)") }
+                    }
+                }
+                if let selected = w.selectedPageID {
+                    // A parked selection may be a pin that has since moved; switching checks it again.
+                    if w.spaceID == window.spaceID, !local.contains(selected), !pinPages.contains(selected) {
+                        problems.append("selectedPageID refers to no page")
+                    }
+                    if let site = w.site(containing: selected), site.currentPageID != selected { problems.append("selected page is not its site's current page") }
+                } else if !w.sites.isEmpty {
+                    problems.append("window has pages but nothing selected")
+                }
+                if let split = w.split {
+                    if !local.contains(split.leading) || !local.contains(split.trailing) { problems.append("split refers to a page not in the window") }
+                    if split.leading == split.trailing { problems.append("split of a page with itself") }
+                    if !(0.2...0.8).contains(split.fraction) { problems.append("split fraction out of range") }
                 }
             }
-            if let selected = w.selectedPageID {
-                if !local.contains(selected) && !pinPages.contains(selected) { problems.append("selectedPageID refers to no page") }
-                if let site = w.site(containing: selected), site.currentPageID != selected { problems.append("selected page is not its site's current page") }
-            } else if !w.sites.isEmpty {
-                problems.append("window has pages but nothing selected")
-            }
-            if let split = w.split {
-                if !local.contains(split.leading) || !local.contains(split.trailing) { problems.append("split refers to a page not in the window") }
-                if split.leading == split.trailing { problems.append("split of a page with itself") }
-                if !(0.2...0.8).contains(split.fraction) { problems.append("split fraction out of range") }
-            }
-            if let frame = w.frame, frame.count != 4 { problems.append("window frame is not four numbers") }
+            if let frame = window.frame, frame.count != 4 { problems.append("window frame is not four numbers") }
         }
 
-        var shelfKeys = Set<SiteKey>()
+        var shelfKeys = Set<String>()
         for entry in shelf {
             if !siteIDs.insert(entry.id).inserted { problems.append("duplicate site id (shelf \(entry.name))") }
-            if !shelfKeys.insert(entry.key).inserted { problems.append("two shelf entries for \(entry.key.host)") }
+            if !shelfKeys.insert("\(entry.space?.raw.uuidString ?? "") \(entry.key.host)").inserted { problems.append("two shelf entries for \(entry.key.host)") }
             if entry.pages.isEmpty { problems.append("empty shelf entry \(entry.name)") }
             for page in entry.pages {
                 if !pageIDs.insert(page.id).inserted { problems.append("duplicate page id (shelved \(page.name))") }
@@ -877,7 +1028,7 @@ public final class BrowserStore {
         return nil
     }
 
-    private func findSite(_ id: SiteID) -> (w: Int, s: Int)? {
+    func findSite(_ id: SiteID) -> (w: Int, s: Int)? {
         for wi in windows.indices {
             if let si = windows[wi].sites.firstIndex(where: { $0.id == id }) { return (wi, si) }
         }
@@ -911,7 +1062,7 @@ public final class BrowserStore {
 
     // MARK: - Internals: placing and removing pages
 
-    private enum Placement {
+    enum Placement {
         /// A new site goes at the end of the bar.
         case end
         /// A new site goes at the start of the bar.
@@ -924,7 +1075,7 @@ public final class BrowserStore {
         case exact(site: SiteID, index: Int)
     }
 
-    private struct Detached {
+    struct Detached {
         var page: Page
         var siteIndex: Int
         var pageIndex: Int
@@ -942,7 +1093,7 @@ public final class BrowserStore {
 
     /// Puts a page on a window's bar: into the site with its key when there is one, otherwise
     /// into a new site. Does not touch selection.
-    private func insert(_ page: Page, key: SiteKey, siteName: String?, into w: inout WindowState, at placement: Placement) {
+    func insert(_ page: Page, key: SiteKey, siteName: String?, into w: inout WindowState, at placement: Placement) {
         var page = page
         if let si = w.sites.firstIndex(where: { $0.key == key }) {
             page.name = displayName(page, siteName: w.sites[si].name)
@@ -977,7 +1128,7 @@ public final class BrowserStore {
 
     /// Takes a page off a window's bar, removing its site when that leaves it empty.
     /// Does not touch selection or split: follow with `repair`.
-    private func detach(_ id: PageID, from w: inout WindowState) -> Detached? {
+    func detach(_ id: PageID, from w: inout WindowState) -> Detached? {
         guard let at = indices(of: id, in: w) else { return nil }
         let site = w.sites[at.s]
         let page = w.sites[at.s].pages.remove(at: at.p)
@@ -1041,26 +1192,28 @@ public final class BrowserStore {
         if changed { emit(.selectionChanged(w.id)) }
     }
 
-    private func pushClosed(_ d: Detached, window: WindowID) {
+    private func pushClosed(_ d: Detached, window: WindowID, space: SpaceID?) {
         latestHistory[d.page.id] = nil
-        closed.append(ClosedPage(page: d.page, key: d.key, siteName: d.siteName, siteID: d.siteID, index: d.pageIndex, window: window))
+        closed.append(ClosedPage(page: d.page, key: d.key, siteName: d.siteName, siteID: d.siteID, index: d.pageIndex, window: window,
+                                 space: space))
         if closed.count > Self.closedCap { closed.removeFirst(closed.count - Self.closedCap) }
     }
 
-    /// One shelf entry per site key; the entry that just received pages moves to the front.
-    func addToShelf(_ pages: [Page], key: SiteKey, name: String) {
+    /// One shelf entry per site key and space; the entry that just received pages moves to the front.
+    /// `quiet` says nothing to the shell (an import, which has no web views to suspend).
+    func addToShelf(_ pages: [Page], key: SiteKey, name: String, space: SpaceID?, quiet: Bool = false) {
         guard !pages.isEmpty else { return }
         let t = now()
-        if let i = shelf.firstIndex(where: { $0.key == key }) {
+        if let i = shelf.firstIndex(where: { $0.key == key && $0.space == space }) {
             var entry = shelf.remove(at: i)
             entry.pages.insert(contentsOf: pages, at: 0)
             entry.shelvedAt = t
             entry.name = name
             shelf.insert(entry, at: 0)
         } else {
-            shelf.insert(ShelfEntry(key: key, name: name, pages: pages, shelvedAt: t), at: 0)
+            shelf.insert(ShelfEntry(key: key, name: name, pages: pages, shelvedAt: t, space: space), at: 0)
         }
-        emit(.pagesShelved(pages.map(\.id), key: key))
+        if !quiet { emit(.pagesShelved(pages.map(\.id), key: key)) }
     }
 
     // MARK: - Internals: usage and history
@@ -1080,7 +1233,7 @@ public final class BrowserStore {
     private func ensureStats() {
         let t = now()
         for w in windows {
-            for site in w.sites {
+            for site in w.allSites {
                 if siteStats[site.key] == nil {
                     siteStats[site.key] = Usage(at: t)
                     if w.isPrivate { transientStats.insert(site.key) }
@@ -1098,7 +1251,8 @@ public final class BrowserStore {
             latestHistory[page.id] = nil
             return
         }
-        let entry = HistoryEntry(url: page.url, title: title, name: page.name, key: key, visitedAt: now())
+        let entry = HistoryEntry(url: page.url, title: title, name: page.name, key: key, visitedAt: now(),
+                                 profile: profileID(ofPage: page.id))
         history.insert(entry, at: 0)
         if history.count > Self.historyCap { history.removeLast(history.count - Self.historyCap) }
         latestHistory[page.id] = entry.id
@@ -1119,6 +1273,7 @@ public final class BrowserStore {
 
     /// Ends every action: tops up stats, schedules a save and delivers the events it queued.
     func commit(mutated: Bool = true) {
+        guard holding == 0 else { return }
         if mutated {
             normalizeFocus()
             ensureStats()

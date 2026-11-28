@@ -251,4 +251,7 @@ public enum BarAction: Sendable, Equatable {
     case movePage(PageID, toIndex: Int)
     /// A page was dropped onto another page: show the two side by side (dragged one trailing).
     case splitPages(PageID, onto: PageID)
+    case moveSiteToSpace(SiteID, SpaceID)
+    case movePinToSpace(SiteID, SpaceID)
+    case setPinShared(SiteID, Bool)
 }

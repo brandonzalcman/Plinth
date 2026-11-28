@@ -10,6 +10,7 @@ struct ClosedPage: Codable, Sendable, Equatable {
     var siteID: SiteID
     var index: Int
     var window: WindowID
+    var space: SpaceID? = nil
 }
 
 /// The on-disk form of the whole store: `state.json`.
@@ -37,6 +38,9 @@ struct StoreSnapshot: Codable {
     var picks: [String: PickRecord]? = nil
     /// Dismissals, back-off and the offer, for stores with a `GroupSuggestionPolicy`.
     var groupSuggestions: GroupSuggestionState? = nil
+    /// Spaces and the profiles besides the default one (see Spaces.swift). Absent without spaces.
+    var spaces: [Space]? = nil
+    var profiles: [SpaceProfile]? = nil
 
     private struct VersionProbe: Decodable { var version: Int }
 

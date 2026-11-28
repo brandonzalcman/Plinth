@@ -145,8 +145,29 @@ public struct PinnedSite: Identifiable, Codable, Sendable, Equatable {
     /// last member leaving removes the folder. Saved before folders existed: no folder.
     public var folder: PinFolder?
 
-    public init(id: SiteID = SiteID(), key: SiteKey, name: String, homeURL: URL, page: Page, folder: PinFolder? = nil) {
+    /// The space the pin belongs to; nil while there are no spaces.
+    public var space: SpaceID?
+    /// Shown in every space that uses the same profile as `space`.
+    public var isShared: Bool
+
+    public init(id: SiteID = SiteID(), key: SiteKey, name: String, homeURL: URL, page: Page, folder: PinFolder? = nil,
+                space: SpaceID? = nil, isShared: Bool = false) {
         self.id = id; self.key = key; self.name = name; self.homeURL = homeURL; self.page = page; self.folder = folder
+        self.space = space; self.isShared = isShared
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, key, name, homeURL, page, folder, space, isShared }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(SiteID.self, forKey: .id)
+        key = try c.decode(SiteKey.self, forKey: .key)
+        name = try c.decode(String.self, forKey: .name)
+        homeURL = try c.decode(URL.self, forKey: .homeURL)
+        page = try c.decode(Page.self, forKey: .page)
+        folder = try c.decodeIfPresent(PinFolder.self, forKey: .folder)
+        space = try c.decodeIfPresent(SpaceID.self, forKey: .space)
+        isShared = try c.decodeIfPresent(Bool.self, forKey: .isShared) ?? false
     }
 }
 
@@ -196,14 +217,22 @@ public struct WindowState: Identifiable, Codable, Sendable, Equatable {
     /// closed-page stack, site stats, co-open time, saved state and sync, and discards them when the
     /// window closes. Never written to disk.
     public var isPrivate: Bool
+    /// The space on screen; nil while there are no spaces, and always for a private window.
+    /// `sites`, `selectedPageID`, `split` and `focusedGroup` are this space's.
+    public var spaceID: SpaceID?
+    /// The window's pages in its other spaces.
+    public var parked: [SpaceTabs]
 
     public init(id: WindowID = WindowID(), sites: [Site] = [], selectedPageID: PageID? = nil,
-                split: SplitPair? = nil, frame: [Double]? = nil, focusedGroup: GroupID? = nil, isPrivate: Bool = false) {
+                split: SplitPair? = nil, frame: [Double]? = nil, focusedGroup: GroupID? = nil, isPrivate: Bool = false,
+                spaceID: SpaceID? = nil, parked: [SpaceTabs] = []) {
         self.id = id; self.sites = sites; self.selectedPageID = selectedPageID; self.split = split; self.frame = frame
-        self.focusedGroup = focusedGroup; self.isPrivate = isPrivate
+        self.focusedGroup = focusedGroup; self.isPrivate = isPrivate; self.spaceID = spaceID; self.parked = parked
     }
 
-    private enum CodingKeys: String, CodingKey { case id, sites, selectedPageID, split, frame, focusedGroup, isPrivate }
+    private enum CodingKeys: String, CodingKey {
+        case id, sites, selectedPageID, split, frame, focusedGroup, isPrivate, spaceID, parked
+    }
 
     /// `isPrivate` is newer than the first state files, so it may be missing.
     public init(from decoder: Decoder) throws {
@@ -215,7 +244,29 @@ public struct WindowState: Identifiable, Codable, Sendable, Equatable {
         frame = try c.decodeIfPresent([Double].self, forKey: .frame)
         focusedGroup = try c.decodeIfPresent(GroupID.self, forKey: .focusedGroup)
         isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+        spaceID = try c.decodeIfPresent(SpaceID.self, forKey: .spaceID)
+        parked = try c.decodeIfPresent([SpaceTabs].self, forKey: .parked) ?? []
     }
+
+    /// Puts the current space's pages away and shows `space`'s. Plain bookkeeping: the store
+    /// decides when, and what to select.
+    public mutating func show(_ space: SpaceID?) {
+        guard space != spaceID else { return }
+        if let spaceID {
+            parked.removeAll { $0.space == spaceID }
+            let tabs = SpaceTabs(space: spaceID, sites: sites, selectedPageID: selectedPageID, split: split, focusedGroup: focusedGroup)
+            if !tabs.isEmpty { parked.append(tabs) }
+        }
+        sites = []; selectedPageID = nil; split = nil; focusedGroup = nil
+        if let i = parked.firstIndex(where: { $0.space == space }) {
+            let tabs = parked.remove(at: i)
+            sites = tabs.sites; selectedPageID = tabs.selectedPageID; split = tabs.split; focusedGroup = tabs.focusedGroup
+        }
+        spaceID = space
+    }
+
+    /// The sites of every space in this window, the one on screen first.
+    public var allSites: [Site] { parked.isEmpty ? sites : sites + parked.flatMap(\.sites) }
 
     /// Every page on screen in this window: the selected page plus its split partner.
     public var visiblePageIDs: Set<PageID> {
@@ -242,14 +293,16 @@ public struct WindowState: Identifiable, Codable, Sendable, Equatable {
 /// later from the same site are merged into the existing entry.
 public struct ShelfEntry: Identifiable, Codable, Sendable, Equatable {
     public let id: SiteID
+    /// The space the pages came from; nil while there are no spaces.
+    public var space: SpaceID? = nil
     public var key: SiteKey
     public var name: String
     public var pages: [Page]
     /// When the most recent page joined the entry.
     public var shelvedAt: Date
 
-    public init(id: SiteID = SiteID(), key: SiteKey, name: String, pages: [Page], shelvedAt: Date) {
-        self.id = id; self.key = key; self.name = name; self.pages = pages; self.shelvedAt = shelvedAt
+    public init(id: SiteID = SiteID(), key: SiteKey, name: String, pages: [Page], shelvedAt: Date, space: SpaceID? = nil) {
+        self.id = id; self.key = key; self.name = name; self.pages = pages; self.shelvedAt = shelvedAt; self.space = space
     }
 }
 
@@ -262,10 +315,13 @@ public struct HistoryEntry: Identifiable, Codable, Sendable, Equatable {
     public var visitedAt: Date
     /// Seconds the page was frontmost during this visit. Later: only entries with 30 s or more are embedded.
     public var dwell: TimeInterval
+    /// The profile the visit happened in; nil is the default profile.
+    public var profile: ProfileID? = nil
 
-    public init(id: UUID = UUID(), url: URL, title: String, name: String, key: SiteKey, visitedAt: Date, dwell: TimeInterval = 0) {
+    public init(id: UUID = UUID(), url: URL, title: String, name: String, key: SiteKey, visitedAt: Date, dwell: TimeInterval = 0,
+                profile: ProfileID? = nil) {
         self.id = id; self.url = url; self.title = title; self.name = name; self.key = key
-        self.visitedAt = visitedAt; self.dwell = dwell
+        self.visitedAt = visitedAt; self.dwell = dwell; self.profile = profile
     }
 }
 
@@ -288,6 +344,8 @@ public struct SearchResult: Identifiable, Sendable, Equatable {
     /// The one result confident enough to be the default for what was typed (an inline-completion
     /// quality match). Always first in its list.
     public var isTopHit: Bool
+    /// The name of the other space the result lives in, when choosing it would switch spaces.
+    public var spaceName: String? = nil
 
     public init(id: String, target: Target, title: String, subtitle: String, key: SiteKey, byMeaning: Bool = false, isTopHit: Bool = false) {
         self.id = id; self.target = target; self.title = title; self.subtitle = subtitle; self.key = key

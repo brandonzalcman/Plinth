@@ -58,4 +58,8 @@ public enum StoreEvent: Sendable, Equatable {
     case selectionChanged(WindowID)
     /// The page should load this URL (reopened pages, pin reset, address typed for an existing page).
     case navigate(PageID, URL)
+    /// The window now shows another space, or a space's look or profile changed under it.
+    case spaceChanged(WindowID)
+    /// The page moved to another profile: its web view must be destroyed, and made again when needed.
+    case pageReset(PageID)
 }
