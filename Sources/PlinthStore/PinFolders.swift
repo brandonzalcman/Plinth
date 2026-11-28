@@ -25,27 +25,34 @@ extension BrowserStore {
     /// Moves the pin into an existing folder, after its last member. Does nothing for an unknown folder.
     public func movePin(_ pin: SiteID, toFolder folderID: UUID) {
         guard let pi = pins.firstIndex(where: { $0.id == pin }),
-              let folder = pins.compactMap(\.folder).first(where: { $0.id == folderID }),
-              pins[pi].folder?.id != folderID else { return }
+              let member = pins.first(where: { $0.folder?.id == folderID }), let folder = member.folder,
+              pins[pi].folder?.id != folderID, canJoin(pins[pi], member) else { return }
         var moved = pins.remove(at: pi)
         moved.folder = folder
+        moved.space = member.space
+        moved.isShared = member.isShared
         let at = pins.lastIndex { $0.folder?.id == folderID }.map { $0 + 1 } ?? pins.count
         pins.insert(moved, at: at)
         pruneAndTidyPinFolders()
+        repairPinSelections()
         commit()
     }
 
     /// A pin dropped on another pin: a new folder holding the other pin, with this one after it. When
     /// the other pin is already in a folder, this one joins that folder instead.
     public func groupPins(_ pin: SiteID, onto other: SiteID) {
-        guard pin != other, pins.contains(where: { $0.id == pin }), let oi = pins.firstIndex(where: { $0.id == other }) else { return }
+        guard pin != other, let source = pins.first(where: { $0.id == pin }),
+              let oi = pins.firstIndex(where: { $0.id == other }) else { return }
         if let f = pins[oi].folder { movePin(pin, toFolder: f.id); return }
+        guard canJoin(source, pins[oi]) else { return }
         let folder = PinFolder(name: uniqueFolderName(PinFolder.defaultName))
         pins[oi].folder = folder
         var moved = pins.remove(at: pins.firstIndex { $0.id == pin }!)
         moved.folder = folder
+        if let target = pins.first(where: { $0.id == other }) { moved.space = target.space; moved.isShared = target.isShared }
         pins.insert(moved, at: pins.firstIndex { $0.id == other }! + 1)
         pruneAndTidyPinFolders()
+        repairPinSelections()
         commit()
     }
 
@@ -92,6 +99,12 @@ extension BrowserStore {
         guard tidy != pins else { return false }
         pins = tidy
         return true
+    }
+
+    /// Folder mates live in one space, so joining may move the pin to its mate's. Not when that
+    /// space already pins the site: a space pins a site once.
+    private func canJoin(_ pin: PinnedSite, _ mate: PinnedSite) -> Bool {
+        pin.space == mate.space || !pins.contains { $0.id != pin.id && $0.space == mate.space && $0.key == pin.key }
     }
 
     private func clean(_ s: String?) -> String? {

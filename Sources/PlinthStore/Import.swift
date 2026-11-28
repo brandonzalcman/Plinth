@@ -21,11 +21,11 @@ extension BrowserStore {
     /// (same URL and the same second) skipped, trimmed to the history cap. Returns how many
     /// entries were added and survived the cap. Only http and https URLs are taken.
     @discardableResult
-    public func importHistory(_ visits: [(title: String, url: URL, date: Date)]) -> Int {
+    public func importHistory(_ visits: [(title: String, url: URL, date: Date)], profile: ProfileID? = nil) -> Int {
         struct Slot: Hashable { var url: URL; var second: Int64 }
         func slot(_ url: URL, _ date: Date) -> Slot { Slot(url: url, second: Int64(date.timeIntervalSinceReferenceDate.rounded(.down))) }
 
-        var seen = Set(history.map { slot($0.url, $0.visitedAt) })
+        var seen = Set(history.filter { $0.profile == profile }.map { slot($0.url, $0.visitedAt) })
         var fresh: [HistoryEntry] = []
         for v in visits {
             guard let scheme = v.url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { continue }
@@ -35,7 +35,7 @@ extension BrowserStore {
             let shown = title.isEmpty ? (v.url.host ?? v.url.absoluteString) : title
             let name = namer.name(title: shown, url: v.url, siteName: identity.siteName(for: key))
             fresh.append(HistoryEntry(url: v.url, title: shown, name: name.isEmpty ? shown : name, key: key,
-                                      visitedAt: v.date, dwell: 0))
+                                      visitedAt: v.date, dwell: 0, profile: profile))
         }
         guard !fresh.isEmpty else { return 0 }
         let freshIDs = Set(fresh.map(\.id))

@@ -7,14 +7,16 @@ extension BrowserStore {
     /// What the command bar lists while typing: a bounded, grouped list (top hit, then open,
     /// pinned and shelved pages, then history), ranked by frecency and past choices, with one row
     /// per page and at most two history rows per site. See `SuggestionRanker`.
-    public func suggestions(for query: String, limit: Int = 7) -> [SearchResult] {
+    /// With spaces, `window` picks the profile whose history is searched, and names the space of
+    /// any result that choosing would switch to.
+    public func suggestions(for query: String, limit: Int = 7, in window: WindowID? = nil) -> [SearchResult] {
         let tokens = Self.fold(query).split(whereSeparator: { $0.isWhitespace }).map(String.init)
         lastSuggestionQuery = tokens.isEmpty ? "" : query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tokens.isEmpty, limit > 0 else { return [] }
-        suggestionIndex.update(with: history)
+        let index = refreshedIndex(profile: window.flatMap { activeSpace(in: $0)?.profile })
 
-        var candidates = suggestionIndex.candidates(matching: tokens)
-        candidates += suggestionIndex.candidates(typedBefore: picks, query: tokens.joined(separator: " "))
+        var candidates = index.candidates(matching: tokens)
+        candidates += index.candidates(typedBefore: picks, query: tokens.joined(separator: " "))
         candidates += livePageCandidates(tokens: tokens)
         var ranked = SuggestionRanker.rank(tokens: tokens, rawQuery: query, candidates: candidates,
                                            picks: picks, now: now(), limit: limit)
@@ -29,7 +31,17 @@ extension BrowserStore {
             ranked.insert(home, at: 0)
             if ranked.count > limit { ranked.removeLast(ranked.count - limit) }
         }
-        return ranked
+        return window.map { namingSpaces(ranked, from: $0) } ?? ranked
+    }
+
+    /// The suggestion index brought up to date with one profile's history.
+    func refreshedIndex(profile: ProfileID?) -> SuggestionIndex {
+        guard let profile else {
+            suggestionIndex.update(with: history(profile: nil))
+            return suggestionIndex
+        }
+        profileIndexes[profile, default: SuggestionIndex()].update(with: history(profile: profile))
+        return profileIndexes[profile] ?? SuggestionIndex()
     }
 
     /// The front page of the site a single plain word names: a well-known site, or a host the user
@@ -119,7 +131,7 @@ extension BrowserStore {
                 result: SearchResult(id: id, target: target, title: title, subtitle: Self.displayURL(page.url), key: key)))
         }
         for window in windows where !window.isPrivate {
-            for site in window.sites {
+            for site in window.allSites {
                 for page in site.pages {
                     make(.open, page: page, siteName: site.name, key: site.key, id: "page-\(page.id.raw.uuidString)",
                          target: .openPage(page.id, window: window.id), title: page.name)

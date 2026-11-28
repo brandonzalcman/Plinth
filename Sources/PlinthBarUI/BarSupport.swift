@@ -12,6 +12,10 @@ struct BarContext {
     var reduceMotion: Bool
     var drag: BarDragModel
     var pinDrag: PinDragModel
+    /// The other spaces; empty without spaces.
+    var spaces: [BarSpaceTarget] = []
+    /// The pins shown in every space; nil when there is nothing to share them with.
+    var sharedPins: Set<SiteID>?
 
     var hoverAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.12) }
 

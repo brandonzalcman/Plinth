@@ -103,9 +103,13 @@ let utc = TimeZone(identifier: "UTC")!
         var awards: [String: Int] = [:]
         for d in 1...12 { awards[String(format: "day:2026-02-%02d", d)] = 10 }
         mac.ingest([LoyaltyLedger(deviceID: "P", platform: .ios, awards: awards).encoded()])
+        #expect(mac.acknowledgedLevel == 1)          // looking at a waiting level-up does not claim it
+        #expect(mac.totals.level.number == 2)
         #expect(mac.claimLevelUp()?.number == 2)
+        #expect(mac.acknowledgedLevel == 2)
         #expect(mac.claimLevelUp() == nil)
         #expect(engine("M", clock: clock, file: file).claimLevelUp() == nil)   // remembered across launches
+        #expect(engine("M", clock: clock, file: file).acknowledgedLevel == 2)
     }
 
     @Test func unknownOrMissingPlatformKeepsTheLedger() {

@@ -13,6 +13,9 @@ public enum CommandSubmission: Equatable {
 /// field, better matches sit closer to it, and ↑ moves away from the field, which is visually up.
 /// The selected row is filled with the accent; hover is a separate, fainter Haze wash.
 ///
+/// With `tabActions`, tabs that already exist get rows of their own ("Switch to tab", "Go to
+/// pinned tab", "Restore tab") beside the literal row, and one of them can take Return.
+///
 /// With `semanticResults`, typing also runs a by-meaning search about 250 ms after the last
 /// keystroke (cancelled by further typing). Its hits, and any `byMeaning` rows the synchronous
 /// `results` returned, are listed after the keyword results under a small "By meaning" heading
@@ -24,6 +27,7 @@ public struct CommandBarView: View {
     private let results: (String) -> [SearchResult]
     private let semanticResults: ((String) async -> [SearchResult])?
     private let searchSuggestions: ((String) async -> [String])?
+    private let tabActions: ((String, [SearchResult]) -> CommandHead)?
     private let icon: (SiteKey) -> NSImage?
     private let onSubmit: (CommandSubmission) -> Void
     private let onDismiss: () -> Void
@@ -64,11 +68,13 @@ public struct CommandBarView: View {
                 results: @escaping (String) -> [SearchResult],
                 semanticResults: ((String) async -> [SearchResult])? = nil,
                 searchSuggestions: ((String) async -> [String])? = nil,
+                tabActions: ((String, [SearchResult]) -> CommandHead)? = nil,
                 icon: @escaping (SiteKey) -> NSImage?,
                 onSubmit: @escaping (CommandSubmission) -> Void,
                 onDismiss: @escaping () -> Void) {
         self.initialText = initialText; self.opensNewPage = opensNewPage; self.accent = accent
         self.results = results; self.semanticResults = semanticResults; self.searchSuggestions = searchSuggestions; self.icon = icon; self.onSubmit = onSubmit; self.onDismiss = onDismiss
+        self.tabActions = tabActions
         _text = State(initialValue: initialText)
     }
 
@@ -76,6 +82,8 @@ public struct CommandBarView: View {
         case literal(String, isURL: Bool)
         /// A phrase the search engine suggests for what is typed; choosing it searches for it.
         case suggestion(String)
+        /// Goes to a tab that already exists (only with `tabActions`).
+        case action(TabAction)
         case result(SearchResult)
     }
 
@@ -226,6 +234,38 @@ public struct CommandBarView: View {
                             .foregroundStyle(soft)
                             .accessibilityHidden(true)
                     }
+                case .action(let action):
+                    SiteIconView(key: action.result.key, name: action.result.key.host,
+                                 image: icon(action.result.key), size: 16)
+                    HStack(spacing: 0) {
+                        Text(Self.verb(for: action.kind) + " ")
+                            .foregroundStyle(soft)
+                            .fixedSize()
+                        Text(action.result.title)
+                            .fontWeight(.medium)
+                            .foregroundStyle(strong)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .font(.system(size: 13))
+                    .layoutPriority(1)
+                    if action.result.subtitle != action.result.title {
+                        Text(action.result.subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(soft)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 8)
+                    if selected {
+                        Text("↩")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(soft)
+                            .accessibilityHidden(true)
+                    }
+                    if let space = action.result.spaceName { Tag(text: space, palette: palette, onSelection: selected) }
+                    Tag(text: Self.tag(for: action.result.target), palette: palette, onSelection: selected,
+                        warm: Self.isShelf(action.result.target))
                 case .result(let result):
                     SiteIconView(key: result.key, name: result.key.host,
                                  image: icon(result.key), size: 16)
@@ -242,6 +282,7 @@ public struct CommandBarView: View {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 8)
+                    if let space = result.spaceName { Tag(text: space, palette: palette, onSelection: selected) }
                     Tag(text: result.isTopHit ? "Top hit" : Self.tag(for: result), palette: palette, onSelection: selected,
                         warm: Self.isShelf(result.target))
                 }
@@ -324,7 +365,19 @@ public struct CommandBarView: View {
             // The engine's suggestions come right after the literal row, before history.
             let suggested = engineSuggestions.prefix(Self.maxSuggestionRows).map { Row.suggestion($0) }
             let head: [Row]
-            if let top = keyword.first, top.isTopHit {
+            var preselected = 0
+            if let tabActions {
+                let plan = tabActions(query, keyword)
+                let leading = plan.leading.map { item -> Row in
+                    switch item {
+                    case .literal: return literal
+                    case .action(let action): return .action(action)
+                    case .result(let result): return .result(result)
+                    }
+                }
+                head = Array((leading + suggested + plan.rest.map(Row.result)).prefix(Self.maxRows))
+                preselected = plan.selection
+            } else if let top = keyword.first, top.isTopHit {
                 let others = keyword.dropFirst().map(Row.result)
                 head = Array(([Row.result(top), literal] + suggested + others).prefix(Self.maxRows))
             } else {
@@ -335,7 +388,7 @@ public struct CommandBarView: View {
             meaningStart = head.count + bookmarkRows.count
             showsRecents = false
             suggestedEnd = 0
-            if resetSelection { selection = 0 }
+            if resetSelection { selection = preselected }
         }
         if let current = selection, !rows.indices.contains(current) { selection = rows.isEmpty ? nil : rows.count - 1 }
     }
@@ -403,6 +456,13 @@ public struct CommandBarView: View {
         switch row {
         case .literal(let value, _), .suggestion(let value):
             onSubmit(.text(value, newPage: opensNewPage || newPage))
+        case .action(let action):
+            // ⌥/⌘ asks for another copy, in a new page; otherwise the tab itself, however the bar was opened.
+            if newPage {
+                onSubmit(.text(action.url.absoluteString, newPage: true))
+            } else {
+                onSubmit(.result(action.result))
+            }
         case .result(let result):
             // `.result` cannot carry "in a new page". A history hit is just an address, so with
             // ⌥/⌘ held it goes out as text; the other targets already exist and are simply shown.
@@ -426,6 +486,14 @@ public struct CommandBarView: View {
         case .pin: return "Pinned"
         case .shelf: return "Shelf"
         case .history: return "History"
+        }
+    }
+
+    static func verb(for kind: TabAction.Kind) -> String {
+        switch kind {
+        case .switchToTab: return "Switch to tab"
+        case .goToPinned: return "Go to pinned tab"
+        case .restore: return "Restore tab"
         }
     }
 
@@ -453,8 +521,12 @@ public struct CommandBarView: View {
             return isURL ? "Go to \(displayAddress(value))" : "Search for \(value)"
         case .suggestion(let phrase):
             return "Suggested search, \(phrase)"
+        case .action(let action):
+            return ["\(verb(for: action.kind)), \(action.result.title)", action.result.subtitle,
+                    isShelf(action.result.target) ? "on the shelf" : "", action.result.spaceName.map { "in \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
         case .result(let result):
-            return [result.title, result.subtitle, result.isTopHit ? "top hit" : tag(for: result)].filter { !$0.isEmpty }.joined(separator: ", ")
+            return [result.title, result.subtitle, result.isTopHit ? "top hit" : tag(for: result),
+                    result.spaceName.map { "in \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
         }
     }
 

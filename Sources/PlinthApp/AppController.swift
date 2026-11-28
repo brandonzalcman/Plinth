@@ -265,6 +265,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         case .navigate(let id, let url):
             if let page = store.page(id) { _ = pool.webView(for: page) }
             pool.load(url, in: id)
+        case .spaceChanged(let window):
+            controllers[window]?.refreshContent()
+        case .pageReset(let id):
+            pool.close(id)
         }
     }
 
@@ -394,6 +398,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         case .movePage(let id, let index): store.movePage(id, toIndex: index)
         case .splitPages(let dragged, let target):
             if dragged != target { store.split(target, with: dragged, in: windowID) }
+        case .moveSiteToSpace(let site, let space):
+            store.moveSite(site, toSpace: space)
+        case .movePinToSpace(let pin, let space):
+            store.movePin(pin, toSpace: space)
+        case .setPinShared(let pin, let shared):
+            store.setPinShared(pin, shared)
         }
         controller.refreshContent()
     }

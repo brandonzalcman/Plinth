@@ -58,6 +58,11 @@ struct PinTileView: View {
         .help(pin.name + shortcutSuffix(pin.shortcut))
         .contextMenu {
             moveToFolderMenu(pin, folders: folders, ctx: ctx)
+            moveToSpaceMenu(ctx) { .movePinToSpace(pin.id, $0) }
+            if let shared = ctx.sharedPins {
+                Toggle("Show in All Spaces", isOn: Binding(get: { shared.contains(pin.id) },
+                                                           set: { ctx.onAction(.setPinShared(pin.id, $0)) }))
+            }
             Button("Reset to Home") { ctx.onAction(.resetPin(pin.id)) }
             Button("Unpin") { ctx.onAction(.unpin(pin.id)) }
         }
@@ -124,6 +129,7 @@ func siteMenuItems(_ site: BarSiteItem, ctx: BarContext) -> some View {
     Button(site.isKept ? "Stop Keeping" : "Keep on Bar") { ctx.onAction(.setKept(site.id, !site.isKept)) }
     Button("Pin") { ctx.onAction(.pinSite(site.id)) }
     Button("Put Away") { ctx.onAction(.shelveSite(site.id)) }
+    moveToSpaceMenu(ctx) { .moveSiteToSpace(site.id, $0) }
     Divider()
     Button("Close Site") { ctx.onAction(.closeSite(site.id)) }
 }

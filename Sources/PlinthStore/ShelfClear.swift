@@ -13,11 +13,13 @@ extension BrowserStore {
 
     /// Empties the shelf. Returns how many pages it held (0 when it was empty: nothing changes).
     /// A clear that is still undoable is committed first, so only the latest clear can be undone.
-    @discardableResult public func clearShelf() -> Int {
-        guard !shelf.isEmpty else { return 0 }
+    /// With `space`, only that space's entries go.
+    @discardableResult public func clearShelf(space: SpaceID? = nil) -> Int {
+        let leaving = shelf.filter { space == nil || $0.space == space }
+        guard !leaving.isEmpty else { return 0 }
         commitClearedShelf()
-        clearedShelf = shelf
-        shelf = []
+        clearedShelf = leaving
+        shelf.removeAll { space == nil || $0.space == space }
         commit()
         return clearedShelfPageCount
     }
@@ -31,7 +33,7 @@ extension BrowserStore {
         var restored = 0
         for entry in back where !entry.pages.isEmpty {
             restored += entry.pages.count
-            if let i = shelf.firstIndex(where: { $0.key == entry.key }) {
+            if let i = shelf.firstIndex(where: { $0.key == entry.key && $0.space == entry.space }) {
                 var merged = shelf[i]
                 let known = Set(merged.pages.map(\.id))
                 merged.pages.append(contentsOf: entry.pages.filter { !known.contains($0.id) })
