@@ -90,6 +90,10 @@ public enum LoyaltyEvent: Sendable, Equatable {
 
     public func isUnlocked(_ colourway: LoyaltyColourway) -> Bool { colourway.unlockLevel <= totals.level.number }
 
+    /// The highest level the user has been told about (see `claimLevelUp`). A total above it is a
+    /// level-up still waiting, so an app can check for one without claiming it before it can be shown.
+    public var acknowledgedLevel: Int { acknowledged }
+
     /// The level the user has reached but not yet been told about, once. Covers a level reached by
     /// points arriving from another device as well as by this device's own events.
     public func claimLevelUp() -> LoyaltyLevel? {
