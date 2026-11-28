@@ -52,12 +52,13 @@ final class Clock: @unchecked Sendable {
 @MainActor struct Rig {
     let store: BrowserStore
     let fader = FakeFader()
-    let clock = Clock()
+    let clock: Clock
     let log = EventLog()
 
-    init(dir: URL? = nil) {
-        let clock = self.clock
-        store = BrowserStore(identity: FakeIdentity(), namer: FakeNamer(), fader: fader, storageDirectory: dir, now: { clock.t })
+    init(dir: URL? = nil, clock: Clock = Clock(), groupPolicy: GroupSuggestionPolicy? = nil) {
+        self.clock = clock
+        store = BrowserStore(identity: FakeIdentity(), namer: FakeNamer(), fader: fader, storageDirectory: dir, now: { clock.t },
+                             groupPolicy: groupPolicy)
         let log = self.log
         store.onEvent = { log.events.append($0) }
     }

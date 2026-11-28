@@ -32,6 +32,11 @@ public final class BrowserStore {
     var dismissedSuggestions: [[SiteKey]] = []
     @ObservationIgnored var coOpenUnsaved: TimeInterval = 0
     @ObservationIgnored var suggestionCache: [WindowID: (signature: Int, result: GroupSuggestion?)] = [:]
+    /// Calmer group suggestions (GroupSuggestionPolicy.swift); nil keeps the simple rules of Groups.swift.
+    @ObservationIgnored let groupPolicy: GroupSuggestionPolicy?
+    @ObservationIgnored var offers = GroupOfferTracker()
+    /// Bumped when what `groupSuggestion(for:)` answers may have changed.
+    var suggestionRevision = 0
     /// Site keys whose usage record exists only because a private window has the site open. They
     /// are never counted, never saved and dropped when the private window goes (Private.swift).
     @ObservationIgnored var transientStats: Set<SiteKey> = []
@@ -61,12 +66,15 @@ public final class BrowserStore {
     @ObservationIgnored public private(set) var recoveredCorruptFile: URL?
 
     public init(identity: any SiteIdentifying, namer: any PageNaming, fader: any FadeEvaluating,
-                storageDirectory: URL?, now: @escaping @Sendable () -> Date = { Date() }) {
+                storageDirectory: URL?, now: @escaping @Sendable () -> Date = { Date() },
+                groupPolicy: GroupSuggestionPolicy? = nil) {
         self.identity = identity
         self.namer = namer
         self.fader = fader
         self.storageDirectory = storageDirectory
         self.now = now
+        self.groupPolicy = groupPolicy
+        offers.launchedAt = now()
         load()
     }
 
@@ -650,7 +658,8 @@ public final class BrowserStore {
                                      history: history, siteStats: stats, closed: closed, latestHistory: latest,
                                      groups: groups, coOpen: coOpenRecordsForSaving(),
                                      dismissedSuggestions: dismissedSuggestions.map { $0.map(\.host) },
-                                     picks: picks.isEmpty ? nil : picks)
+                                     picks: picks.isEmpty ? nil : picks,
+                                     groupSuggestions: offers.state == GroupSuggestionState() ? nil : offers.state)
         let data = try snapshot.encoded()
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         try data.write(to: storageDirectory.appendingPathComponent(StoreSnapshot.fileName), options: .atomic)
@@ -687,7 +696,10 @@ public final class BrowserStore {
         dismissedSuggestions = (snapshot.dismissedSuggestions ?? []).map { $0.map(SiteKey.init) }
         loadCoOpen(snapshot.coOpen ?? [])
         picks = snapshot.picks ?? [:]
+        offers.state = snapshot.groupSuggestions ?? GroupSuggestionState()
         sanitize()
+        groupPolicy?.adopt(dismissedSuggestions.map { Set($0.map(\.host)) }, firstTime: snapshot.groupSuggestions == nil,
+                           at: now(), into: &offers.state)
     }
 
     /// Makes loaded state obey the invariants without throwing anything away that can be kept:

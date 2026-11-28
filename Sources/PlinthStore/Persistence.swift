@@ -35,6 +35,8 @@ struct StoreSnapshot: Codable {
     var dismissedSuggestions: [[String]]? = nil
     /// Command-bar choices by canonical address (see SuggestionResults.swift).
     var picks: [String: PickRecord]? = nil
+    /// Dismissals, back-off and the offer, for stores with a `GroupSuggestionPolicy`.
+    var groupSuggestions: GroupSuggestionState? = nil
 
     private struct VersionProbe: Decodable { var version: Int }
 
