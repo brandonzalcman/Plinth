@@ -17,6 +17,8 @@ public struct BottomBarView: View {
     private let nav: BarNavState
 
     @Environment(\.colorScheme) private var colorScheme
+    private let spaces: [BarSpaceTarget]
+    private let sharedPins: Set<SiteID>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drag: BarDragModel
     @State private var pinDrag = PinDragModel()
@@ -33,7 +35,11 @@ public struct BottomBarView: View {
                 icon: @escaping (SiteKey) -> NSImage?,
                 downloads: BarDownloadsState? = nil,
                 nav: BarNavState = BarNavState(),
+                spaces: [BarSpaceTarget] = [],
+                sharedPins: Set<SiteID>? = nil,
                 onAction: @escaping (BarAction) -> Void) {
+        self.spaces = spaces
+        self.sharedPins = sharedPins
         self.downloads = downloads
         self.nav = nav
         self.layoutForWidth = layoutForWidth
@@ -80,7 +86,8 @@ public struct BottomBarView: View {
     public var body: some View {
         let palette = BarPalette.resolve(colorScheme)
         let ctx = BarContext(metrics: metrics, palette: palette, accent: accent, icon: icon,
-                             onAction: onAction, reduceMotion: reduceMotion, drag: drag, pinDrag: pinDrag)
+                             onAction: onAction, reduceMotion: reduceMotion, drag: drag, pinDrag: pinDrag,
+                             spaces: spaces, sharedPins: sharedPins)
         let _ = configureDrag()
         let shape = RoundedRectangle(cornerRadius: metrics.barCornerRadius, style: .continuous)
         GeometryReader { geo in

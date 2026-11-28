@@ -45,6 +45,14 @@ public struct Space: Identifiable, Codable, Sendable, Equatable {
     public var iconIsSymbol: Bool { icon.allSatisfy { $0.isASCII } && !icon.isEmpty }
 }
 
+/// Another space, as the bar's "Move to Space" menus list it.
+public struct BarSpaceTarget: Sendable, Equatable, Identifiable {
+    public let id: SpaceID
+    public var name: String
+
+    public init(id: SpaceID, name: String) { self.id = id; self.name = name }
+}
+
 /// The pages a window holds in a space that is not on screen.
 public struct SpaceTabs: Codable, Sendable, Equatable {
     public var space: SpaceID

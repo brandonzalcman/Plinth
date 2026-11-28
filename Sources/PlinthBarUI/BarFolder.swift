@@ -161,6 +161,16 @@ private struct FolderTray: View {
     }
 }
 
+/// "Move to Space ▸ each other space", when there are others.
+@ViewBuilder
+func moveToSpaceMenu(_ ctx: BarContext, action: @escaping (SpaceID) -> BarAction) -> some View {
+    if !ctx.spaces.isEmpty {
+        Menu("Move to Space") {
+            ForEach(ctx.spaces) { space in Button(space.name) { ctx.onAction(action(space.id)) } }
+        }
+    }
+}
+
 /// "Move to Folder ▸ New Folder / each other folder", for a pin tile.
 @ViewBuilder
 func moveToFolderMenu(_ pin: BarPinItem, folders: [BarFolderItem], ctx: BarContext) -> some View {
