@@ -29,6 +29,7 @@ extension BrowserStore {
               pins[pi].folder?.id != folderID else { return }
         var moved = pins.remove(at: pi)
         moved.folder = folder
+        if let member = pins.first(where: { $0.folder?.id == folderID }) { moved.space = member.space; moved.isShared = member.isShared }
         let at = pins.lastIndex { $0.folder?.id == folderID }.map { $0 + 1 } ?? pins.count
         pins.insert(moved, at: at)
         pruneAndTidyPinFolders()
@@ -44,6 +45,7 @@ extension BrowserStore {
         pins[oi].folder = folder
         var moved = pins.remove(at: pins.firstIndex { $0.id == pin }!)
         moved.folder = folder
+        if let target = pins.first(where: { $0.id == other }) { moved.space = target.space; moved.isShared = target.isShared }
         pins.insert(moved, at: pins.firstIndex { $0.id == other }! + 1)
         pruneAndTidyPinFolders()
         commit()
