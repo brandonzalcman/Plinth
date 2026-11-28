@@ -25,6 +25,9 @@ import PlinthModel
 // one), was not dismissed (nor part of a dismissed set), and leaves at least one other site on the
 // bar to hide. Ties go to the set whose sorted hosts come first. No suggestion is made while the
 // window is focused on a group.
+//
+// A store made with a `GroupSuggestionPolicy` suggests by that instead (GroupSuggestionPolicy.swift
+// and GroupOffers.swift); the co-open record, the groups and dismissing and accepting are shared.
 
 /// An unordered pair of site keys, stored sorted by host.
 struct CoOpenPair: Hashable, Sendable {
@@ -39,6 +42,8 @@ struct CoOpenStat: Equatable, Sendable {
     var seconds: TimeInterval
     /// Last time the pair was co-open, or the last decay step, whichever is later.
     var updatedAt: Date
+    /// Use of the two together. Only a store with a `GroupSuggestionPolicy` records it.
+    var use: PairUse? = nil
 }
 
 /// On-disk form of one co-open pair.
@@ -47,6 +52,7 @@ struct CoOpenRecord: Codable, Sendable, Equatable {
     var b: String
     var seconds: TimeInterval
     var updatedAt: Date
+    var use: PairUse? = nil
 }
 
 extension BrowserStore {
@@ -90,9 +96,11 @@ extension BrowserStore {
             stat.updatedAt = max(stat.updatedAt, t)
             coOpen[pair] = stat
         }
+        if let groupPolicy { noteSiteUse(seconds: dt, at: t, groupPolicy) }
         decayCoOpen(at: t)
         if coOpen.count > Self.coOpenPairCap * 3 / 2 { trimCoOpen(to: Self.coOpenPairCap) }
         refreshQualifiedPairs()
+        if let groupPolicy { reviewGroupOffer(at: t, groupPolicy) }
         coOpenUnsaved += dt
         if coOpenUnsaved >= Self.coOpenSaveInterval {
             coOpenUnsaved = 0
@@ -109,6 +117,10 @@ extension BrowserStore {
         let interval = Self.coOpenDecayInterval
         var gone: [CoOpenPair] = []
         for (pair, var stat) in coOpen {
+            if let use = stat.use, t.timeIntervalSince(use.updatedAt) >= interval {
+                stat.use = use.decayed(at: t, interval: interval, minimum: Self.coOpenMinimum)
+                coOpen[pair] = stat
+            }
             let idle = t.timeIntervalSince(stat.updatedAt)
             guard idle >= interval else { continue }
             let periods = (idle / interval).rounded(.down)
@@ -119,9 +131,11 @@ extension BrowserStore {
         for pair in gone { coOpen[pair] = nil }
     }
 
-    /// The longest co-open pairs first; ties by hosts so the order is stable.
+    /// The most used together, then the longest co-open pairs first; ties by hosts so the order is stable.
     func rankedCoOpen() -> [(pair: CoOpenPair, stat: CoOpenStat)] {
         coOpen.map { (pair: $0.key, stat: $0.value) }.sorted { x, y in
+            let together = (x.stat.use?.together ?? 0, y.stat.use?.together ?? 0)
+            if together.0 != together.1 { return together.0 > together.1 }
             if x.stat.seconds != y.stat.seconds { return x.stat.seconds > y.stat.seconds }
             if x.pair.a.host != y.pair.a.host { return x.pair.a.host < y.pair.a.host }
             return x.pair.b.host < y.pair.b.host
@@ -142,7 +156,8 @@ extension BrowserStore {
 
     func coOpenRecordsForSaving() -> [CoOpenRecord] {
         rankedCoOpen().prefix(Self.coOpenPairCap).map {
-            CoOpenRecord(a: $0.pair.a.host, b: $0.pair.b.host, seconds: $0.stat.seconds, updatedAt: $0.stat.updatedAt)
+            CoOpenRecord(a: $0.pair.a.host, b: $0.pair.b.host, seconds: $0.stat.seconds, updatedAt: $0.stat.updatedAt,
+                         use: $0.stat.use)
         }
     }
 
@@ -154,7 +169,11 @@ extension BrowserStore {
                   r.updatedAt.timeIntervalSinceReferenceDate.isFinite else { continue }
             let pair = CoOpenPair(a, b)
             if let old = coOpen[pair], old.seconds >= r.seconds { continue }
-            coOpen[pair] = CoOpenStat(seconds: r.seconds, updatedAt: r.updatedAt)
+            let use = r.use.flatMap { u in
+                u.together.isFinite && u.together >= 0 && u.dayTogether.isFinite
+                    && u.updatedAt.timeIntervalSinceReferenceDate.isFinite ? u : nil
+            }
+            coOpen[pair] = CoOpenStat(seconds: r.seconds, updatedAt: r.updatedAt, use: use)
         }
         decayCoOpen(at: now())
         trimCoOpen(to: Self.coOpenPairCap)
@@ -163,9 +182,10 @@ extension BrowserStore {
 
     // MARK: - Suggestions
 
-    /// The group to suggest for this window right now, if any. Deterministic. Ignoring it changes nothing.
+    /// The group to suggest for this window right now, if any. Deterministic. Reading it changes nothing.
     public func groupSuggestion(for window: WindowID) -> GroupSuggestion? {
-        guard let w = self.window(window), w.focusedGroup == nil, !w.isPrivate else { return nil }
+        if let groupPolicy { return offeredSuggestion(for: window, groupPolicy) }
+        guard groupSuggestionsEnabled, let w = self.window(window), w.focusedGroup == nil, !w.isPrivate else { return nil }
         var hasher = Hasher()
         for site in w.sites { hasher.combine(site.key); hasher.combine(site.name) }
         hasher.combine(qualifiedPairs)
@@ -224,6 +244,7 @@ extension BrowserStore {
         if dismissedSuggestions.count > Self.dismissedSuggestionCap {
             dismissedSuggestions.removeFirst(dismissedSuggestions.count - Self.dismissedSuggestionCap)
         }
+        if let groupPolicy { recordDismissal(of: Set(set), soft: false, groupPolicy) }
         commit()
     }
 
@@ -232,6 +253,7 @@ extension BrowserStore {
         var keys: [SiteKey] = []
         for key in suggestion.keys where !key.host.isEmpty && !keys.contains(key) { keys.append(key) }
         guard !keys.isEmpty else { return GroupID() } // refers to nothing, like openPage on an unknown window
+        if let groupPolicy { recordAcceptance(of: Set(keys), groupPolicy) }
         if let existing = groups.first(where: { Set($0.keys) == Set(keys) }) { return existing.id }
         var given: [SiteKey: String] = [:]
         for (key, name) in zip(suggestion.keys, suggestion.siteNames) where given[key] == nil {
